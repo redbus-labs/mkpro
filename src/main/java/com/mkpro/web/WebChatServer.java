@@ -52,6 +52,8 @@ public class WebChatServer {
     private volatile com.mkpro.commands.CommandRegistry commandRegistry;
 
     private volatile RestApiHandler restApiHandler;
+    private volatile com.mkpro.api.ApiGatewayServer sharedApiGateway;
+    private volatile java.util.concurrent.ExecutorService httpExecutor;
 
     // All connected WebSocket clients
     private final Set<WebSocket> clients = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -123,6 +125,13 @@ public class WebChatServer {
     }
 
     /**
+     * Get the shared OpenAI/vLLM &amp; Anthropic API Gateway mounted on this WebChatServer port.
+     */
+    public com.mkpro.api.ApiGatewayServer getSharedApiGateway() {
+        return sharedApiGateway;
+    }
+
+    /**
      * Start both HTTP and WebSocket servers.
      */
     public void start() throws IOException {
@@ -130,11 +139,26 @@ public class WebChatServer {
         restApiHandler = new RestApiHandler(mkproContext, knowledgeStore, topicIndex,
             commandRegistry, centralMemory, this);
 
-        // HTTP server for static files
+        // Initialize shared OpenAI/vLLM & Anthropic API Gateway mounted on the WebChatServer HTTP port
+        if (mkproContext != null) {
+            com.mkpro.api.ApiGatewayConfig baseCfg = mkproContext.getApiGatewayConfig();
+            com.mkpro.api.ApiGatewayConfig sharedCfg = (baseCfg != null)
+                    ? baseCfg.toBuilder().port(httpPort).sharedWithWeb(true).build()
+                    : com.mkpro.api.ApiGatewayConfig.forSharedWeb(httpPort);
+            sharedApiGateway = new com.mkpro.api.ApiGatewayServer(mkproContext, sharedCfg);
+            sharedApiGateway.markSharedMounted();
+            if (mkproContext.getApiGatewayServer() == null) {
+                mkproContext.setApiGatewayServer(sharedApiGateway);
+            }
+        }
+
+        // HTTP server for static files, REST API, and OpenAI/Anthropic API Gateway
         httpServer = HttpServer.create(new InetSocketAddress(httpPort), 0);
         httpServer.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
-            if ("/".equals(path) || "/index.html".equals(path) || "/academic".equals(path) || "/academic.html".equals(path) || "/academic_view.html".equals(path)) {
+            if (sharedApiGateway != null && sharedApiGateway.handleIfApiRoute(exchange, path)) {
+                // Handled by OpenAI/vLLM & Anthropic API Gateway (/v1/*, /health, /tokenize, OPTIONS)
+            } else if ("/".equals(path) || "/index.html".equals(path) || "/academic".equals(path) || "/academic.html".equals(path) || "/academic_view.html".equals(path)) {
                 serveResource(exchange, "/web/academic_view.html", "text/html");
             } else if ("/classic".equals(path) || "/classic/".equals(path) || "/classic.html".equals(path)) {
                 serveResource(exchange, "/web/index.html", "text/html");
@@ -149,7 +173,8 @@ public class WebChatServer {
                 exchange.close();
             }
         });
-        httpServer.setExecutor(null);
+        httpExecutor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        httpServer.setExecutor(httpExecutor);
         httpServer.start();
 
         // WebSocket server
@@ -157,13 +182,31 @@ public class WebChatServer {
         wsServer.start();
 
         System.out.println("\u001b[36m[Web UI] http://localhost:" + httpPort + " (WebSocket: ws://localhost:" + wsPort + ")\u001b[0m");
+        if (sharedApiGateway != null) {
+            System.out.println("\u001b[36m[API Gateway] OpenAI/vLLM: http://localhost:" + httpPort + "/v1"
+                    + " | Anthropic: ANTHROPIC_BASE_URL=http://localhost:" + httpPort
+                    + " (shared with Web UI)\u001b[0m");
+        }
     }
 
     /**
      * Stop both servers.
      */
     public void stop() {
+        if (sharedApiGateway != null) {
+            try {
+                sharedApiGateway.stop();
+            } catch (Exception ignored) {}
+            if (mkproContext != null && mkproContext.getApiGatewayServer() == sharedApiGateway) {
+                mkproContext.setApiGatewayServer(null);
+            }
+            sharedApiGateway = null;
+        }
         if (httpServer != null) httpServer.stop(0);
+        if (httpExecutor != null) {
+            try { httpExecutor.shutdownNow(); } catch (Exception ignored) {}
+            httpExecutor = null;
+        }
         if (wsServer != null) {
             try { wsServer.stop(1000); } catch (Exception e) { /* ignore */ }
         }

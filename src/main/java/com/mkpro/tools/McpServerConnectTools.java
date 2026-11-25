@@ -438,6 +438,14 @@ public class McpServerConnectTools {
 
                 return Single.fromCallable(() -> {
                     try {
+                        com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                                com.mkpro.api.engine.TurnExecutionContext.current();
+                        if (turnCtx != null && turnCtx.getApprovalPolicy() != com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE) {
+                            return Collections.singletonMap("error",
+                                    "Blocked by API " + turnCtx.getApprovalPolicy().name()
+                                            + " policy: cannot save component " + fname);
+                        }
+
                         Path cwd = Paths.get("").toAbsolutePath();
                         McpProjectScanner.ProjectInfo project = detectProject(cwd);
 
@@ -446,6 +454,9 @@ public class McpServerConnectTools {
                         Path filePath = resolveOutputPath(project, fname);
                         Files.createDirectories(filePath.getParent());
                         Files.writeString(filePath, content);
+                        if (turnCtx != null) {
+                            turnCtx.recordModifiedFile(filePath.toAbsolutePath().toString());
+                        }
 
                         String relativePath = cwd.relativize(filePath).toString();
                         progress("Saved → " + relativePath + " (" + content.length() + " chars)");

@@ -56,34 +56,25 @@ public class MkPro {
             registerCommands(registry);
             webRegistry = registry;
 
-            // 3. Start web server if --web flag is present
-            int webPort = getWebPort(args);
-            if (webPort > 0) {
-                com.mkpro.web.WebChatServer webServer = new com.mkpro.web.WebChatServer(webPort);
-                webServer.setCentralMemory(context.getCentralMemory());
-                webServer.setContext(context);
-                webServer.setCommandRegistry(registry);
-                if (context.getKnowledgeStore() != null && context.getTopicIndex() != null) {
-                    webServer.setKnowledgeComponents(context.getKnowledgeStore(), context.getTopicIndex());
-                }
-                webServer.start();
-                context.setWebChatServer(webServer);
-            }
+            // 2a. Parse API Gateway configuration from CLI flags + environment variables
+            boolean headlessMode = hasHeadlessFlag(args) || context.isHeadless();
+            boolean standaloneApiRequested = com.mkpro.api.ApiGatewayConfig.hasStandaloneApiFlag(args);
+            com.mkpro.api.ApiGatewayConfig parsedApiConfig =
+                    com.mkpro.api.ApiGatewayConfig.fromCliArgs(args, !standaloneApiRequested);
+            context.setApiGatewayConfig(parsedApiConfig);
 
-            // 2b. Initialize Event Bus and register sinks
+            // 2b. Initialize Event Bus & EditApprovalService BEFORE starting Web UI or API Gateway servers
             com.mkpro.events.MkProEventBus eventBus = new com.mkpro.events.MkProEventBus();
             com.mkpro.events.MkProEventBus.INSTANCE = eventBus;
-            eventBus.register(new com.mkpro.events.TerminalSink());
-            if (context.getWebChatServer() != null) {
-                eventBus.register(new com.mkpro.events.WebSocketSink(context.getWebChatServer()));
+            if (!headlessMode) {
+                eventBus.register(new com.mkpro.events.TerminalSink());
             }
             context.setEventBus(eventBus);
 
-            // Initialize EditApprovalService
             com.mkpro.events.EditApprovalService approvalService = new com.mkpro.events.EditApprovalService();
             com.mkpro.events.EditApprovalService.INSTANCE = approvalService;
 
-            // Wire event bus to MakerLoop
+            // Wire event bus to MakerLoop early before accepting server traffic
             if (context.getMakerLoop() != null) {
                 context.getMakerLoop().setEventBus(eventBus);
                 // Set model save path for periodic saves
@@ -130,6 +121,29 @@ public class MkPro {
                 }
             }
 
+            // 3. Start web server if --web flag is present
+            int webPort = getWebPort(args);
+            if (webPort > 0) {
+                com.mkpro.web.WebChatServer webServer = new com.mkpro.web.WebChatServer(webPort);
+                webServer.setCentralMemory(context.getCentralMemory());
+                webServer.setContext(context);
+                webServer.setCommandRegistry(registry);
+                if (context.getKnowledgeStore() != null && context.getTopicIndex() != null) {
+                    webServer.setKnowledgeComponents(context.getKnowledgeStore(), context.getTopicIndex());
+                }
+                webServer.start();
+                context.setWebChatServer(webServer);
+                eventBus.register(new com.mkpro.events.WebSocketSink(webServer));
+            }
+
+            // 3b. Start standalone OpenAI/vLLM & Anthropic API Gateway if --api / --api-port is present
+            if (standaloneApiRequested) {
+                com.mkpro.api.ApiGatewayServer apiServer =
+                        new com.mkpro.api.ApiGatewayServer(context, parsedApiConfig);
+                apiServer.start();
+                context.setApiGatewayServer(apiServer);
+            }
+
             // Wire command registry to web server for /api/command endpoint
             if (context.getWebChatServer() != null) {
                 context.getWebChatServer().setCommandRegistry(registry);
@@ -155,12 +169,17 @@ public class MkPro {
                 registry.executeCommand(hasInternalFlag(args) ? "/mq on internal" : "/mq on", context);
             }
 
-            // 5. Restore user preferences from previous session
-            restoreSessionPreferences(context, args, registry);
+            // 5. Restore user preferences from previous session (skipped in --headless service mode)
+            if (!headlessMode) {
+                restoreSessionPreferences(context, args, registry);
+            }
 
-            // 6. Start the UI Loop (or keep alive on CountDownLatch if --headless and --worker)
-            if (hasWorkerFlag(args) && hasHeadlessFlag(args)) {
-                System.out.println(ANSI_GREEN + "[Worker] Running in headless RabbitMQ worker mode. Press Ctrl+C to stop." + ANSI_RESET);
+            // 6. Start the UI Loop (or keep alive on CountDownLatch if --headless with --worker, --web, or --api)
+            boolean hasHeadlessServer = hasWorkerFlag(args)
+                    || context.getWebChatServer() != null
+                    || context.getApiGatewayServer() != null;
+            if (headlessMode && hasHeadlessServer) {
+                System.out.println(ANSI_GREEN + "[Headless] Running in headless service mode. Press Ctrl+C to stop." + ANSI_RESET);
                 new java.util.concurrent.CountDownLatch(1).await();
             } else {
                 TerminalUI ui = new TerminalUI(context, registry);
@@ -208,6 +227,7 @@ public class MkPro {
         registry.register(new SessionCommand());
         registry.register(new KnowledgeCommand());
         registry.register(new WebCommand());
+        registry.register(new ApiServerCommand());
         registry.register(new SchedulerCommand());
         registry.register(new FactsCommand());
         registry.register(new JlamaCommand());
@@ -361,17 +381,27 @@ public class MkPro {
     }
 
     private static int getWebPort(String[] args) {
+        if (args == null) return -1;
         for (int i = 0; i < args.length; i++) {
-            if ("--web".equals(args[i])) {
+            String arg = args[i];
+            if (arg == null) continue;
+            if ("--web".equalsIgnoreCase(arg)) {
                 // Check if next arg is a port number
                 if (i + 1 < args.length) {
                     try {
-                        return Integer.parseInt(args[i + 1]);
+                        return Integer.parseInt(args[i + 1].trim());
                     } catch (NumberFormatException e) {
                         // Not a number, use default
                     }
                 }
                 return 8080; // Default port
+            } else if (arg.toLowerCase().startsWith("--web=")) {
+                String rawPort = arg.substring("--web=".length()).trim();
+                try {
+                    return Integer.parseInt(rawPort);
+                } catch (NumberFormatException e) {
+                    return 8080;
+                }
             }
         }
         return -1; // Not enabled

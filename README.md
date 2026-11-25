@@ -265,6 +265,13 @@ Empower agents (`Coder`, `SysAdmin`, `Tester`, `UbuntuOps`) and users to autonom
 - **Declarative Tool Suites**: `ComputerUseTools` (`computer_init_vm`, `computer_screenshot`, `computer_click`, `computer_move_or_drag`, `computer_type`, `computer_key`, `computer_scroll`, `computer_launch_app`) and `BrowserUseTools` (`browser_open`, `browser_snapshot`, `browser_act`, `browser_extract_markdown`, `browser_close`).
 - **CLI & Live Interactive Web UI**: Manage directly via `/computer status|init|mode|screenshot|click|type|key|launch|open` or open the **`🖥️ VM Screen`** modal in both Academic and Classic views for live click-through control backed by `/api/computer/*`.
 
+## 🔌 vLLM / OpenAI & Anthropic API Gateway
+
+Expose `mkpro`'s 15-agent engineering team as a drop-in **OpenAI / vLLM & Anthropic API server** for **Codex CLI**, **Claude Code**, **Cursor**, **Cline**, **Open WebUI**, and Python SDKs — see **[vLLM / OpenAI & Anthropic API Gateway Guide](docs/API_GATEWAY.md)** for full details:
+- **Dual Protocols & Streaming**: Native OpenAI/vLLM (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` + `previous_response_id`, `GET /health`, `POST /tokenize`) and Anthropic (`POST /v1/messages`, `POST /v1/messages/count_tokens`) with SSE streaming (`reasoning_content`, `thinking_delta`, `text_delta`, `tool_calls`/`function_call`/`tool_use`).
+- **Autonomous & Hybrid Pass-Through Modes**: Run `mkpro` end-to-end as a single virtual model (`mkpro-auto`, `mkpro-coder`, `mkpro-architect`, plus Codex/Claude aliases) or append `:passthrough` / set `X-MkPro-Mode: passthrough` to yield client tool calls back to agentic IDEs and CLIs.
+- **Flexible Deployment & Security**: Launch standalone (`--headless --api 11435`), share the `--web 8080` port, or manage live via `/api-server on|off|status|mode|approval`, protected by localhost-first binding, Bearer/`x-api-key` auth, CORS, and `auto_approve` / `read_only` / `fail_fast` policies.
+
 ## 🌐 REST API
 
 When running with `--web`, mkpro exposes a full HTTP REST API alongside the WebSocket chat. No additional configuration needed.
@@ -392,6 +399,7 @@ On first launch, select your execution runner (InMemory, MapDB, or Postgres). Us
 
 ## 📚 Additional Documentation
 
+- **[vLLM / OpenAI & Anthropic API Gateway](docs/API_GATEWAY.md)** — Dual-protocol OpenAI/vLLM (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/health`, `/tokenize`) & Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) gateway, Autonomous vs. Hybrid Pass-Through modes, virtual models & fast-path routing, client recipes (Codex CLI, Claude Code, SDKs, Cursor, Cline, Open WebUI), and approval policies.
 - **[VM-First Computer Use & Set-of-Mark Browser Use](docs/COMPUTER_AND_BROWSER_USE.md)** — Remote `DISPLAY=:99` virtual desktop architecture, zero-sudo `~/.local/mkpro_gui` provisioning, `ScreenGridAnnotator` (`0..1000` grid + SoM `[1..N]`), agent tool suites, `/computer` CLI, `🖥️ VM Screen` UI, and `/api/computer/*` endpoints.
 - **[Agent Architecture & Developer Guide](AGENTS.md)** — Overview of the multi-agent architecture, build commands, package structure, v4.9.0 capabilities, and operational rules.
 - **[Knowledge Scheduler](README_knowledge.md)** — Autonomous topic-based knowledge accumulation, TF-IDF search, topic discovery, confidence scoring, and the self-improving flywheel.

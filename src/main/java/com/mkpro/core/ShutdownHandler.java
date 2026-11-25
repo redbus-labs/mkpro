@@ -64,6 +64,14 @@ class ShutdownHandler {
             }
         } catch (Exception e) { /* Silent */ }
 
+        if (context.getApiGatewayServer() != null) {
+            try { context.getApiGatewayServer().stop(); } catch (Exception ignored) {}
+        }
+
+        if (context.getWebChatServer() != null) {
+            try { context.getWebChatServer().stop(); } catch (Exception ignored) {}
+        }
+
         if (context.getRabbitMqWorkerService() != null) {
             try { context.getRabbitMqWorkerService().stop(); } catch (Exception ignored) {}
         }

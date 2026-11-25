@@ -42,16 +42,27 @@ public class CommandRegistry {
                 command.execute(args, context);
                 return true;
             } catch (Exception e) {
-                context.getTerminal().writer().println("Error executing command: " + e.getMessage());
-                if (context.isVerbose()) {
-                    e.printStackTrace(context.getTerminal().writer());
+                if (context != null && context.getTerminal() != null) {
+                    context.getTerminal().writer().println("Error executing command: " + e.getMessage());
+                    if (context.isVerbose()) {
+                        e.printStackTrace(context.getTerminal().writer());
+                    }
+                } else {
+                    System.err.println("Error executing command: " + e.getMessage());
+                    if (context != null && context.isVerbose()) {
+                        e.printStackTrace(System.err);
+                    }
                 }
                 return true; // Still handled as a command
             }
         } else {
             // If it started with a slash but wasn't found, it's an error
             if (commandName.startsWith("/")) {
-                context.getTerminal().writer().println("Unknown command: " + commandName + ". Type /help for assistance.");
+                if (context != null && context.getTerminal() != null) {
+                    context.getTerminal().writer().println("Unknown command: " + commandName + ". Type /help for assistance.");
+                } else {
+                    System.err.println("Unknown command: " + commandName + ". Type /help for assistance.");
+                }
                 return true;
             }
             // Otherwise, let it fall through to the runner

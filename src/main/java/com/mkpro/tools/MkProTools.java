@@ -52,6 +52,11 @@ public class MkProTools {
     public static final String ANSI_RED = "\u001b[31m";
     public static final String ANSI_GREEN = "\u001b[32m";
 
+    private static String apiPolicyBlockMessage(com.mkpro.api.security.ApprovalPolicy policy, String target) {
+        String policyName = (policy != null) ? policy.name() : "READ_ONLY";
+        return "Blocked by API " + policyName + " policy: " + target;
+    }
+
     public static BaseTool createSearchCodebaseTool(MapDBVectorStore vectorStore, EmbeddingService embeddingService) {
         return new BaseTool(
                 "search_codebase",
@@ -292,6 +297,22 @@ public class MkProTools {
                             return Map.of("error", "target_text not found in " + pathStr);
                         }
                         
+                        com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                                com.mkpro.api.engine.TurnExecutionContext.current();
+                        if (turnCtx != null) {
+                            com.mkpro.api.security.ApprovalPolicy policy = turnCtx.getApprovalPolicy();
+                            if (policy != com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE) {
+                                return Map.of("error", apiPolicyBlockMessage(policy, pathStr));
+                            }
+                            Maker.backItUp(validated.toFile());
+                            Files.writeString(validated, updatedContent);
+                            com.mkpro.tools.SymbolIndexTool.invalidate(validated);
+                            com.mkpro.infra.mq.JobScheduleManager.getInstance().notifyFileEdited(pathStr);
+                            turnCtx.recordModifiedFile(pathStr);
+                            return Map.of("result", "Successfully replaced text in " + pathStr,
+                                    "line_count", updatedContent.split("\r\n|\r|\n").length);
+                        }
+
                         com.mkpro.events.EditApprovalService approvalService = com.mkpro.events.EditApprovalService.INSTANCE;
                         com.mkpro.events.MkProEventBus eventBus = com.mkpro.events.MkProEventBus.INSTANCE;
 
@@ -445,6 +466,24 @@ public class MkProTools {
                             oldContent = Files.readString(validated);
                         }
 
+                        com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                                com.mkpro.api.engine.TurnExecutionContext.current();
+                        if (turnCtx != null) {
+                            com.mkpro.api.security.ApprovalPolicy policy = turnCtx.getApprovalPolicy();
+                            if (policy != com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE) {
+                                return Collections.<String, Object>singletonMap("error", apiPolicyBlockMessage(policy, pathStr));
+                            }
+                            if (validated.getParent() != null) Files.createDirectories(validated.getParent());
+                            if (Files.exists(validated)) Maker.backItUp(validated.toFile());
+                            Files.writeString(validated, content,
+                                java.nio.file.StandardOpenOption.CREATE,
+                                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
+                            com.mkpro.tools.SymbolIndexTool.invalidate(validated);
+                            com.mkpro.infra.mq.JobScheduleManager.getInstance().notifyFileEdited(pathStr);
+                            turnCtx.recordModifiedFile(pathStr);
+                            return Collections.<String, Object>singletonMap("status", "File written successfully: " + pathStr);
+                        }
+
                         // Route through approval service
                         com.mkpro.events.EditApprovalService approvalService = com.mkpro.events.EditApprovalService.INSTANCE;
                         com.mkpro.events.MkProEventBus eventBus = com.mkpro.events.MkProEventBus.INSTANCE;
@@ -548,6 +587,22 @@ public class MkProTools {
                             oldContent = Files.readString(path);
                         }
 
+                        // Headless API turn path: enforce policy without emitting interactive UI events
+                        // or mutating interactive turn rollback snapshots.
+                        com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                                com.mkpro.api.engine.TurnExecutionContext.current();
+                        if (turnCtx != null) {
+                            com.mkpro.api.security.ApprovalPolicy policy = turnCtx.getApprovalPolicy();
+                            if (policy != com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE) {
+                                return Collections.singletonMap("error", apiPolicyBlockMessage(policy, finalFilePath));
+                            }
+                            writeFile(path, newContent, finalFilePath);
+                            com.mkpro.tools.SymbolIndexTool.invalidate(path);
+                            com.mkpro.infra.mq.JobScheduleManager.getInstance().notifyFileEdited(finalFilePath);
+                            turnCtx.recordModifiedFile(finalFilePath);
+                            return Collections.singletonMap("status", "File written successfully: " + finalFilePath);
+                        }
+
                         // Create edit proposal
                         String proposalId = "edit-" + System.currentTimeMillis();
                         com.mkpro.events.EditProposal proposal = new com.mkpro.events.EditProposal(
@@ -648,14 +703,23 @@ public class MkProTools {
             @Override public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
                 return Single.fromCallable(() -> {
                     String pathStr = (String) args.get("path");
-                    int x = (int) args.get("x");
-                    int y = (int) args.get("y");
-                    int w = (int) args.get("width");
-                    int h = (int) args.get("height");
+                    com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                            com.mkpro.api.engine.TurnExecutionContext.current();
+                    if (turnCtx != null && turnCtx.getApprovalPolicy() != com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE) {
+                        return Collections.<String, Object>singletonMap("error",
+                                apiPolicyBlockMessage(turnCtx.getApprovalPolicy(), pathStr));
+                    }
+                    int x = ((Number) args.get("x")).intValue();
+                    int y = ((Number) args.get("y")).intValue();
+                    int w = ((Number) args.get("width")).intValue();
+                    int h = ((Number) args.get("height")).intValue();
                     BufferedImage img = ImageIO.read(new File(pathStr));
                     BufferedImage cropped = img.getSubimage(x, y, w, h);
                     File output = new File(pathStr + ".cropped.png");
                     ImageIO.write(cropped, "png", output);
+                    if (turnCtx != null) {
+                        turnCtx.recordModifiedFile(output.getAbsolutePath());
+                    }
                     return Collections.singletonMap("cropped_path", output.getAbsolutePath());
                 });
             }
@@ -677,6 +741,16 @@ public class MkProTools {
             @Override public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
                 return Single.fromCallable(() -> {
                     String command = (String) args.get("command");
+                    com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                            com.mkpro.api.engine.TurnExecutionContext.current();
+                    if (turnCtx != null && turnCtx.getApprovalPolicy() == com.mkpro.api.security.ApprovalPolicy.READ_ONLY) {
+                        Map<String, Object> blocked = new java.util.HashMap<>();
+                        blocked.put("error", apiPolicyBlockMessage(
+                                com.mkpro.api.security.ApprovalPolicy.READ_ONLY,
+                                "shell execution is disabled in READ_ONLY mode"));
+                        blocked.put("exit_code", -1);
+                        return blocked;
+                    }
                     String workingDir = (String) args.get("working_dir");
                     Object timeoutObj = args.get("timeout_seconds");
                     int timeout = 120;

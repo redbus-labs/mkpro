@@ -99,6 +99,9 @@ public class AgentManager {
     "- You SHOULD favor minimal, reversible changes.\n" +
     "- You MUST report errors, risks, or inconsistencies immediately.\n";
 
+    /** Public view of BASE_AGENT_POLICY for API Gateway specialist execution */
+    public static final String BASE_AGENT_POLICY_PUBLIC = BASE_AGENT_POLICY;
+
     private final BaseSessionService sessionService;
     private final BaseArtifactService artifactService;
     private final BaseMemoryService memoryService;
@@ -1145,8 +1148,17 @@ public class AgentManager {
                 final String targetAgent = effectiveAgent;
                 final String targetAgentInstruction = effectiveInstruction;
                 final List<BaseTool> targetTools = effectiveTools;
+                final com.mkpro.api.engine.TurnExecutionContext capturedTurnCtx =
+                        com.mkpro.api.engine.TurnExecutionContext.current();
                 System.out.println(ANSI_BLUE + ">> Delegating to " + targetAgent + "..." + ANSI_RESET);
-                AgentManager.lastDelegatedAgent = targetAgent;
+                if (capturedTurnCtx != null) {
+                    capturedTurnCtx.setLastDelegatedAgent(targetAgent);
+                    capturedTurnCtx.emitLiveEvent(
+                            com.mkpro.api.model.CanonicalDtos.TurnStreamEvent.reasoningDelta(
+                                    "\n[Delegating to " + targetAgent + "...]\n"));
+                } else {
+                    AgentManager.lastDelegatedAgent = targetAgent;
+                }
                 AgentConfig config = agentConfigs != null ? agentConfigs.get(targetAgent) : null;
                 if (config == null) {
                     config = new AgentConfig(Provider.OLLAMA, "llama3");
@@ -1154,17 +1166,23 @@ public class AgentManager {
                 
                 final AgentConfig finalConfig = config;
                 return Single.fromCallable(() -> {
-                    String result = executeSubAgent(new AgentRequest(
-                        targetAgent, 
-                        targetAgentInstruction + contextInfo,
-                        finalConfig.getModelName(),
-                        finalConfig.getProvider(),
-                        instruction,
-                        targetTools,
-                        finalConfig.getServerUrl()
-                    ));
-                    String pruned = com.mkpro.plugins.ToolOutputPruner.pruneText(result, 10_000);
-                    return Collections.singletonMap("result", pruned);
+                    com.mkpro.api.engine.TurnExecutionContext prevCtx =
+                            com.mkpro.api.engine.TurnExecutionContext.attach(capturedTurnCtx);
+                    try {
+                        String result = executeSubAgent(new AgentRequest(
+                            targetAgent, 
+                            targetAgentInstruction + contextInfo,
+                            finalConfig.getModelName(),
+                            finalConfig.getProvider(),
+                            instruction,
+                            targetTools,
+                            finalConfig.getServerUrl()
+                        ));
+                        String pruned = com.mkpro.plugins.ToolOutputPruner.pruneText(result, 10_000);
+                        return Collections.singletonMap("result", pruned);
+                    } finally {
+                        com.mkpro.api.engine.TurnExecutionContext.detach(prevCtx);
+                    }
                 });
             }
         };
@@ -1195,7 +1213,17 @@ public class AgentManager {
             }
             @Override
             public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-                return Single.fromCallable(() -> executeParallelTasks(args));
+                final com.mkpro.api.engine.TurnExecutionContext capturedTurnCtx =
+                        com.mkpro.api.engine.TurnExecutionContext.current();
+                return Single.fromCallable(() -> {
+                    com.mkpro.api.engine.TurnExecutionContext prevCtx =
+                            com.mkpro.api.engine.TurnExecutionContext.attach(capturedTurnCtx);
+                    try {
+                        return executeParallelTasks(args);
+                    } finally {
+                        com.mkpro.api.engine.TurnExecutionContext.detach(prevCtx);
+                    }
+                });
             }
         };
     }
@@ -1222,9 +1250,19 @@ public class AgentManager {
         }
         if (tasks.isEmpty()) return Map.of("result", "Error: No tasks provided", "agents_count", 0, "duration_ms", 0L);
         int count = tasks.size();
+        final com.mkpro.api.engine.TurnExecutionContext capturedTurnCtx =
+                com.mkpro.api.engine.TurnExecutionContext.current();
         List<java.util.concurrent.CompletableFuture<String>> futures = new ArrayList<>();
         for (String[] pair : tasks) {
-            futures.add(java.util.concurrent.CompletableFuture.supplyAsync(() -> runSingleParallelTask(pair[0], pair[1])));
+            futures.add(java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                com.mkpro.api.engine.TurnExecutionContext prevCtx =
+                        com.mkpro.api.engine.TurnExecutionContext.attach(capturedTurnCtx);
+                try {
+                    return runSingleParallelTask(pair[0], pair[1]);
+                } finally {
+                    com.mkpro.api.engine.TurnExecutionContext.detach(prevCtx);
+                }
+            }));
         }
         java.util.concurrent.CompletableFuture.allOf(futures.toArray(new java.util.concurrent.CompletableFuture[0])).join();
         String combined = futures.stream().map(java.util.concurrent.CompletableFuture::join).collect(java.util.stream.Collectors.joining("\n\n"));
@@ -1238,7 +1276,16 @@ public class AgentManager {
             for (String k : agentDefinitions.keySet()) if (k.replace("_", "").equalsIgnoreCase(ag.replace("_", ""))) { ag = k; break; }
         }
         ag = resolveCodingSpecialist(ag, instruction, projectContext);
-        AgentManager.lastDelegatedAgent = ag;
+        com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx != null) {
+            turnCtx.setLastDelegatedAgent(ag);
+            turnCtx.emitLiveEvent(
+                    com.mkpro.api.model.CanonicalDtos.TurnStreamEvent.reasoningDelta(
+                            "\n[Parallel delegating to " + ag + "...]\n"));
+        } else {
+            AgentManager.lastDelegatedAgent = ag;
+        }
         AgentConfig cfg = activeAgentConfigs != null ? activeAgentConfigs.get(ag) : (agentConfigs != null ? agentConfigs.get(ag) : null);
         if (cfg == null) cfg = new AgentConfig(Provider.OLLAMA, "llama3");
         AgentDefinition def = agentDefinitions != null ? agentDefinitions.get(ag) : null;
@@ -1493,9 +1540,10 @@ public class AgentManager {
             throw new IllegalStateException("Could not create LLM for " + request.getAgentName());
         }
 
-        String augmentedInstruction = request.getInstruction() +
+        String augmentedInstruction = com.mkpro.utils.InstructionSanitizer.sanitize(
+            request.getInstruction() +
             "\n\n[System State: Running on Provider: " + request.getProvider() +
-            ", Model: " + request.getModelName() + "]";
+            ", Model: " + request.getModelName() + "]");
 
         LlmAgent subAgent = LlmAgent.builder()
             .name(request.getAgentName())
@@ -1505,45 +1553,146 @@ public class AgentManager {
             .planning(true)
             .build();
 
+        final com.mkpro.api.engine.TurnExecutionContext turnCtx =
+                com.mkpro.api.engine.TurnExecutionContext.current();
+
+        BaseSessionService effectiveSessionService = (turnCtx != null)
+                ? new com.google.adk.sessions.InMemorySessionService()
+                : sessionService;
+        BaseArtifactService effectiveArtifactService = (turnCtx != null)
+                ? new com.google.adk.artifacts.InMemoryArtifactService()
+                : artifactService;
+
         Runner subRunner = Runner.builder()
             .agent(subAgent)
             .appName(appName)
-            .sessionService(sessionService)
-            .artifactService(artifactService)
+            .sessionService(effectiveSessionService)
+            .artifactService(effectiveArtifactService)
             .memoryService(memoryService)
             .build();
 
-        Session subSession = SessionHelper.createSession(subRunner.sessionService(), request.getAgentName()).blockingGet();
-        String sessId = (subSession != null && subSession.id() != null) ? subSession.id() : "default-session";
+        String sessId;
+        if (turnCtx != null) {
+            sessId = turnCtx.getRequestId() + "-" + request.getAgentName() + "-"
+                    + java.util.UUID.randomUUID().toString().substring(0, 6);
+            subRunner.sessionService()
+                    .createSession(appName, request.getAgentName(), SessionHelper.createDefaultState(), sessId)
+                    .blockingGet();
+        } else {
+            Session subSession = SessionHelper.createSession(subRunner.sessionService(), request.getAgentName()).blockingGet();
+            sessId = (subSession != null && subSession.id() != null) ? subSession.id() : "default-session";
+        }
 
         List<Part> subParts = new ArrayList<>();
         subParts.add(Part.fromText(request.getUserPrompt()));
-        if (currentTurnMediaParts != null && !currentTurnMediaParts.isEmpty()) {
-            subParts.addAll(currentTurnMediaParts);
+        List<Part> activeMediaParts = (turnCtx != null) ? turnCtx.getMediaParts() : currentTurnMediaParts;
+        if (activeMediaParts != null && !activeMediaParts.isEmpty()) {
+            subParts.addAll(activeMediaParts);
         }
         Content content = Content.builder().role("user").parts(subParts).build();
 
-        subRunner.runAsync(request.getAgentName(), subSession.id(), content)
+        boolean useSse = (turnCtx != null || request.getChunkConsumer() != null);
+        com.google.adk.agents.RunConfig runConfig = useSse
+                ? com.google.adk.agents.RunConfig.builder()
+                        .streamingMode(com.google.adk.agents.RunConfig.StreamingMode.SSE)
+                        .autoCreateSession(true)
+                        .build()
+                : com.google.adk.agents.RunConfig.builder().build();
+
+        final boolean[] stepFlags = {false, false, false}; // [sawPartialText, sawPartialThought, hasStepUsage]
+        final long[] stepUsage = {0L, 0L, 0L}; // [maxPrompt, maxCandidates, maxTotal] in current LLM step
+
+        Runnable commitStepUsage = () -> {
+            if (stepFlags[2]) {
+                long finalTotal = Math.max(stepUsage[2], stepUsage[0] + stepUsage[1]);
+                tokens[0] += stepUsage[0];
+                tokens[1] += stepUsage[1];
+                tokens[2] += finalTotal;
+                if (turnCtx != null) {
+                    turnCtx.addUsage(stepUsage[0], stepUsage[1], finalTotal);
+                }
+                stepUsage[0] = 0L;
+                stepUsage[1] = 0L;
+                stepUsage[2] = 0L;
+                stepFlags[2] = false;
+            }
+        };
+
+        subRunner.runAsync(request.getAgentName(), sessId, content, runConfig)
             .blockingForEach(event -> {
+                if (turnCtx != null && turnCtx.isCancelled()) {
+                    return;
+                }
+                boolean isPartial = event.partial().orElse(false);
+
                 event.content().ifPresent(c -> {
                     c.parts().orElse(java.util.Collections.emptyList())
                      .forEach(part -> {
+                         boolean isThought = part.thought().orElse(false);
                          part.text().ifPresent(text -> {
                              if (text != null && !text.isEmpty()) {
-                                 output.append(text);
-                                 if (request.getChunkConsumer() != null) {
-                                     request.getChunkConsumer().accept(text);
+                                 if (isThought) {
+                                     if (turnCtx != null && (isPartial || !stepFlags[1])) {
+                                         if (isPartial) {
+                                             stepFlags[1] = true;
+                                         }
+                                         turnCtx.emitLiveEvent(
+                                                 com.mkpro.api.model.CanonicalDtos.TurnStreamEvent.reasoningDelta(text));
+                                     }
+                                 } else if (!useSse || isPartial || !stepFlags[0]) {
+                                     if (isPartial) {
+                                         stepFlags[0] = true;
+                                     }
+                                     output.append(text);
+                                     if (request.getChunkConsumer() != null) {
+                                         request.getChunkConsumer().accept(text);
+                                     }
                                  }
                              }
                          });
                      });
                 });
+
+                if (!isPartial) {
+                    var fcs = event.functionCalls();
+                    if (!fcs.isEmpty()) {
+                        for (var fc : fcs) {
+                            String toolName = fc.name().orElse("tool");
+                            if (turnCtx != null) {
+                                turnCtx.recordToolUsed(toolName);
+                                turnCtx.emitLiveEvent(
+                                        com.mkpro.api.model.CanonicalDtos.TurnStreamEvent.reasoningDelta(
+                                                "[" + request.getAgentName() + " tool: " + toolName + "]\n"));
+                            } else {
+                                lastToolsUsed.add(toolName);
+                            }
+                        }
+                    }
+                }
+
+                // Track maximum/latest token counts across partial SSE chunks for this step
                 event.usageMetadata().ifPresent(u -> {
-                    tokens[0] = u.promptTokenCount().orElse(0);
-                    tokens[1] = u.candidatesTokenCount().orElse(0);
-                    tokens[2] = u.totalTokenCount().orElse(0);
+                    long p = u.promptTokenCount().orElse(0);
+                    long cTok = u.candidatesTokenCount().orElse(0);
+                    long t = u.totalTokenCount().orElse(0);
+                    if (p > 0 || cTok > 0 || t > 0) {
+                        if (p > stepUsage[0]) stepUsage[0] = p;
+                        if (cTok > stepUsage[1]) stepUsage[1] = cTok;
+                        long candidateTotal = t > 0 ? t : (stepUsage[0] + stepUsage[1]);
+                        if (candidateTotal > stepUsage[2]) stepUsage[2] = candidateTotal;
+                        stepFlags[2] = true;
+                    }
                 });
+
+                if (!isPartial) {
+                    commitStepUsage.run();
+                    stepFlags[0] = false;
+                    stepFlags[1] = false;
+                }
             });
+
+        // Flush any remaining uncommitted step usage (e.g. partial-only streams)
+        commitStepUsage.run();
 
         return sessId;
     }

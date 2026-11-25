@@ -107,20 +107,30 @@ public class EditApprovalService {
      */
     public synchronized void recordAppliedEdit(EditProposal proposal, Path validatedPath, boolean existedBefore) {
         if (proposal == null) return;
-        if (pendingNewTurnClear) {
-            activeTurnSnapshots.clear();
-            pendingNewTurnClear = false;
-        }
         String filePath = proposal.getFilePath();
-        currentTurnModifiedFiles.add(filePath);
 
-        String resolved = validatedPath != null ? validatedPath.toAbsolutePath().toString() : filePath;
         if (validatedPath != null) {
             com.mkpro.tools.SymbolIndexTool.invalidate(validatedPath);
         } else {
             com.mkpro.tools.SymbolIndexTool.invalidate(Paths.get(filePath));
         }
-        com.mkpro.infra.mq.JobScheduleManager.getInstance().notifyFileEdited(proposal.getFilePath());
+        com.mkpro.infra.mq.JobScheduleManager.getInstance().notifyFileEdited(filePath);
+
+        // Headless API turns track modified files on TurnExecutionContext and MUST NOT mutate
+        // interactive CLI/Web UI turn rollback snapshots.
+        com.mkpro.api.engine.TurnExecutionContext turnCtx = com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx != null) {
+            turnCtx.recordModifiedFile(filePath);
+            return;
+        }
+
+        if (pendingNewTurnClear) {
+            activeTurnSnapshots.clear();
+            pendingNewTurnClear = false;
+        }
+        currentTurnModifiedFiles.add(filePath);
+
+        String resolved = validatedPath != null ? validatedPath.toAbsolutePath().toString() : filePath;
         TurnEditRecord record = activeTurnSnapshots.get(filePath);
         if (record == null) {
             String orig = proposal.getOldContent() != null ? proposal.getOldContent() : "";
@@ -248,6 +258,12 @@ public class EditApprovalService {
      * Submit a new edit proposal. Returns a Future that resolves to true (approved) or false (rejected).
      */
     public CompletableFuture<Boolean> submitProposal(EditProposal proposal) {
+        com.mkpro.api.engine.TurnExecutionContext turnCtx = com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx != null) {
+            com.mkpro.api.security.ApprovalPolicy policy = turnCtx.getApprovalPolicy();
+            boolean approved = (policy == com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE);
+            return CompletableFuture.completedFuture(approved);
+        }
         CompletableFuture<Boolean> future = new CompletableFuture<>();
         pendingEdits.put(proposal.getId(), new PendingEdit(proposal, future));
         return future;

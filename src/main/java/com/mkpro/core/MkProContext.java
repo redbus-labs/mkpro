@@ -58,11 +58,11 @@ public class MkProContext {
             this.maxTurns = filterConfig.getMaxTurns();
         }
     }
-    private Runner runner;
+    private volatile Runner runner;
     private Session currentSession;
     private BaseSessionService sessionService;
     private BaseArtifactService artifactService;
-    private BaseMemoryService memoryService;
+    private volatile BaseMemoryService memoryService;
     private CentralMemory centralMemory;
     private DiscoveryService discoveryService;
     private P2PMessageBus p2pMessageBus;
@@ -82,9 +82,9 @@ public class MkProContext {
     private Terminal terminal;
     private LineReader lineReader;
     private EmbeddingService embeddingService;
-    private VectorStore vectorStore;
+    private volatile VectorStore vectorStore;
     private AtomicBoolean makerEnabled = new AtomicBoolean(false);
-    private AgentManager agentManager;
+    private volatile AgentManager agentManager;
     private com.mkpro.routing.MarkovRouter markovRouter;
     private com.mkpro.routing.MakerLoop makerLoop;
     private com.mkpro.web.WebChatServer webChatServer;
@@ -99,10 +99,48 @@ public class MkProContext {
     // Event bus
     private com.mkpro.events.MkProEventBus eventBus;
 
+    // OpenAI / vLLM & Anthropic API Gateway
+    // Fair read/write lock: in-flight API turns hold readLock() for their full execution so
+    // rebuildRunner() (writeLock()) waits for active turns to drain before closing vectorStore.
+    private final java.util.concurrent.locks.ReentrantReadWriteLock runnerLock =
+            new java.util.concurrent.locks.ReentrantReadWriteLock(true);
+    private volatile com.mkpro.api.ApiGatewayServer apiGatewayServer;
+    private volatile com.mkpro.api.ApiGatewayConfig apiGatewayConfig;
+    private boolean headless = false;
+
     public MkProContext() {
     }
 
+    public java.util.concurrent.locks.ReentrantReadWriteLock getRunnerLock() {
+        return runnerLock;
+    }
+
+    public com.mkpro.api.ApiGatewayServer getApiGatewayServer() {
+        return apiGatewayServer;
+    }
+
+    public void setApiGatewayServer(com.mkpro.api.ApiGatewayServer apiGatewayServer) {
+        this.apiGatewayServer = apiGatewayServer;
+    }
+
+    public com.mkpro.api.ApiGatewayConfig getApiGatewayConfig() {
+        return apiGatewayConfig;
+    }
+
+    public void setApiGatewayConfig(com.mkpro.api.ApiGatewayConfig apiGatewayConfig) {
+        this.apiGatewayConfig = apiGatewayConfig;
+    }
+
+    public boolean isHeadless() {
+        return headless;
+    }
+
+    public void setHeadless(boolean headless) {
+        this.headless = headless;
+    }
+
     public void rebuildRunner() {
+        runnerLock.writeLock().lock();
         try {
             RunnerType rType = this.currentRunnerType.get();
             System.out.println("\n\u001b[33mRebuilding active runner for mode: " + rType + "...\u001b[0m");
@@ -252,6 +290,8 @@ public class MkProContext {
             this.currentSession = null;
             System.err.println("Fatal: Rebuild sequence failed - " + e.getMessage());
             e.printStackTrace();
+        } finally {
+            runnerLock.writeLock().unlock();
         }
     }
 

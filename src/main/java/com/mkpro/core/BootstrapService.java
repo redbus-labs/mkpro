@@ -60,11 +60,33 @@ public class BootstrapService {
         }
 
         initializeServices(context);
-        setupTerminal(context);
+        if (!isHeadlessServiceMode(args, context)) {
+            setupTerminal(context);
+        }
         
         registerShutdownHook(context);
 
         return context;
+    }
+
+    private static boolean isHeadlessServiceMode(String[] args, MkProContext context) {
+        if (!context.isHeadless() || args == null) {
+            return false;
+        }
+        for (String arg : args) {
+            if (arg == null) continue;
+            int eqIdx = arg.indexOf('=');
+            String flag = (eqIdx >= 0) ? arg.substring(0, eqIdx) : arg;
+            if ("--web".equalsIgnoreCase(flag)
+                    || "--api".equalsIgnoreCase(flag)
+                    || "--api-port".equalsIgnoreCase(flag)
+                    || "--worker".equalsIgnoreCase(flag)
+                    || "--mq".equalsIgnoreCase(flag)
+                    || "--internal".equalsIgnoreCase(flag)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void registerShutdownHook(MkProContext context) {
@@ -246,13 +268,23 @@ public class BootstrapService {
     }
 
     private void parseArgs(String[] args, MkProContext context) {
+        if (args == null) return;
         for (int i = 0; i < args.length; i++) {
-            String arg = args[i];
+            String rawArg = args[i];
+            if (rawArg == null) continue;
+            int eqIdx = rawArg.indexOf('=');
+            String arg = (eqIdx >= 0) ? rawArg.substring(0, eqIdx) : rawArg;
+            String inlineVal = (eqIdx >= 0) ? rawArg.substring(eqIdx + 1) : null;
+
             if ("-v".equalsIgnoreCase(arg) || "--verbose".equalsIgnoreCase(arg)) {
                 context.setVerbose(true);
             } else if ("-r".equalsIgnoreCase(arg) || "--runner".equalsIgnoreCase(arg)) {
-                if (i + 1 < args.length) {
-                    String rVal = args[i + 1].trim();
+                String rVal = inlineVal;
+                if (rVal == null && i + 1 < args.length) {
+                    rVal = args[++i];
+                }
+                if (rVal != null) {
+                    rVal = rVal.trim();
                     if ("1".equals(rVal)) {
                         context.getCurrentRunnerType().set(RunnerType.IN_MEMORY);
                     } else if ("2".equals(rVal)) {
@@ -267,18 +299,38 @@ public class BootstrapService {
                             context.getCurrentRunnerType().set(RunnerType.IN_MEMORY);
                         }
                     }
-                    i++;
                 } else {
                     context.getCurrentRunnerType().set(RunnerType.IN_MEMORY);
                 }
             } else if ("--worker".equalsIgnoreCase(arg) || "--mq".equalsIgnoreCase(arg) || "--headless".equalsIgnoreCase(arg)) {
+                if ("--headless".equalsIgnoreCase(arg)) {
+                    context.setHeadless(true);
+                }
                 if (context.getCurrentRunnerType().get() == null) {
                     context.getCurrentRunnerType().set(RunnerType.IN_MEMORY);
                 }
-            } else if ("--name".equalsIgnoreCase(arg)) {
-                if (i + 1 < args.length) {
-                    context.setInstanceName(args[i+1]);
+            } else if ("--api".equalsIgnoreCase(arg) || "--api-port".equalsIgnoreCase(arg)) {
+                if (context.getCurrentRunnerType().get() == null) {
+                    context.getCurrentRunnerType().set(RunnerType.IN_MEMORY);
+                }
+                if (inlineVal == null && i + 1 < args.length && !args[i + 1].startsWith("-")) {
+                    try {
+                        Integer.parseInt(args[i + 1].trim());
+                        i++;
+                    } catch (NumberFormatException ignored) {}
+                }
+            } else if ("--api-host".equalsIgnoreCase(arg)
+                    || "--api-key".equalsIgnoreCase(arg)
+                    || "--api-mode".equalsIgnoreCase(arg)
+                    || "--api-approval".equalsIgnoreCase(arg)) {
+                if (inlineVal == null && i + 1 < args.length) {
                     i++;
+                }
+            } else if ("--name".equalsIgnoreCase(arg)) {
+                if (inlineVal != null) {
+                    context.setInstanceName(inlineVal);
+                } else if (i + 1 < args.length) {
+                    context.setInstanceName(args[++i]);
                 }
             } else if ("--no-network".equalsIgnoreCase(arg)) {
                 context.setNetworkEnabled(false);

@@ -1,4 +1,4 @@
-# mkpro - The AI Software Engineering Team (v4.9.0)
+# mkpro - The AI Software Engineering Team (v5.1.0)
 
 `mkpro` is an advanced, modular CLI and Web assistant built on the Google Agent Development Kit (ADK). It orchestrates a team of **15 specialized AI agents** to autonomously handle complex software engineering tasks, from coding, surgical refactoring, and testing to security audits, remote Linux infrastructure management, multimodal analysis, and distributed queue worker execution. It supports a multi-provider backend, allowing you to mix and match local models (Ollama, vLLM/OpenAI, Jlama) with powerful cloud models (Gemini, Bedrock, Azure, Sarvam).
 
@@ -15,7 +15,7 @@ Your `mkpro` instance is not just a chatbot; it's a team of experts led by a Coo
 | **UbuntuOps** | **Persistent Remote Sandbox & SSH Specialist**. Manages persistent SSH sessions, executes remote commands, handles remote security policies, and transfers files via SFTP. |
 | **GitAgent** | **Version Control Specialist**. Stages, commits, and pushes code. Enforces semantic commit messages and appends AI session token statistics to commit history. |
 | **Tester** | **QA Engineer**. Writes unit and integration tests, runs test suites, performs browser-based E2E testing via Selenium, and inspects visual/audio artifacts (`vision`, `audio`). |
-| **DocWriter** | **Technical Writer**. Maintains `README.md`, `AGENTS.md`, `AGENT.md`, and Javadocs/Docstrings. Equipped with `codebase_search`, `git_tools` (`git_log`, `git_diff`, `git_status`, `git_show`), and `replace_in_file` to inspect code/commits and update documentation surgically. |
+| **DocWriter** | **Technical Writer**. Maintains `README.md`, `AGENTS.md`, and Javadocs/Docstrings. Equipped with `codebase_search`, `git_tools` (`git_log`, `git_diff`, `git_status`, `git_show`), and `replace_in_file` to inspect code/commits and update documentation surgically. |
 | **SecurityAuditor** | **Security Analyst**. Scans code for vulnerabilities (SQLi, XSS, secrets), runs audit tools (`npm audit`), and recommends hardening steps. |
 | **Architect** | **Principal Engineer**. Reviews high-level design, analyzes cohesion/coupling, enforces design patterns, plans refactoring, and uses **Graph Memory** to store and retrieve system designs. |
 | **DatabaseAdmin** | **DBA**. Writes complex SQL queries, creates schema migration scripts, and analyzes database structures. |
@@ -402,9 +402,9 @@ On first launch, select your execution runner (InMemory, MapDB, or Postgres). Us
 - **[vLLM / OpenAI & Anthropic API Gateway](docs/API_GATEWAY.md)** — Dual-protocol OpenAI/vLLM (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/health`, `/tokenize`) & Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) gateway, Autonomous vs. Hybrid Pass-Through modes, virtual models & fast-path routing, client recipes (Codex CLI, Claude Code, SDKs, Cursor, Cline, Open WebUI), and approval policies.
 - **[VM-First Computer Use & Set-of-Mark Browser Use](docs/COMPUTER_AND_BROWSER_USE.md)** — Remote `DISPLAY=:99` virtual desktop architecture, zero-sudo `~/.local/mkpro_gui` provisioning, `ScreenGridAnnotator` (`0..1000` grid + SoM `[1..N]`), agent tool suites, `/computer` CLI, `🖥️ VM Screen` UI, and `/api/computer/*` endpoints.
 - **[Agent Architecture & Developer Guide](AGENTS.md)** — Overview of the multi-agent architecture, build commands, package structure, v4.9.0 capabilities, and operational rules.
-- **[Knowledge Scheduler](README_knowledge.md)** — Autonomous topic-based knowledge accumulation, TF-IDF search, topic discovery, confidence scoring, and the self-improving flywheel.
-- **[Markov Chain Router](README_markov.md)** — Intent classification, transition probability matrix, learned patterns, stall prediction, and training pipeline.
-- **[Fact Engine](README_fe.md)** — Verified math formulas, relationship graph, Groovy verification scripts, Knowledge→Fact pipeline, project fact discovery, and confidence scoring.
+- **[Knowledge Scheduler](docs/README_knowledge.md)** — Autonomous topic-based knowledge accumulation, TF-IDF search, topic discovery, confidence scoring, and the self-improving flywheel.
+- **[Markov Chain Router](docs/README_markov.md)** — Intent classification, transition probability matrix, learned patterns, stall prediction, and training pipeline.
+- **[Fact Engine](docs/README_fe.md)** — Verified math formulas, relationship graph, Groovy verification scripts, Knowledge→Fact pipeline, project fact discovery, and confidence scoring.
 
 ## 🤝 Contributing
 

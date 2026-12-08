@@ -1,5 +1,5 @@
 rem // mkpro - Autonomous Multi-Agent AI Software Engineering Platform
-rem // Version: 4.9.0 | Academic Research Canvas & Multi-Agent Mesh Verified
+rem // Version: 5.1.0 | Academic Research Canvas & Multi-Agent Mesh Verified
 @echo off
 setlocal
 set "JDK_JAVA_OPTIONS=--add-modules jdk.incubator.vector --enable-preview -Dfile.encoding=UTF-8"

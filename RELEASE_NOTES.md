@@ -1,3 +1,109 @@
+# MkPro v5.1.0 Release Notes
+
+**Release Type:** Minor Release (`v5.1.0`)
+
+---
+
+## 🌟 Release Overview: MkPro 5.1.0 Release
+
+We are excited to announce **MkPro v5.1.0**, a feature-rich release that transforms `mkpro` into a drop-in **vLLM / OpenAI & Anthropic-Compatible API Gateway** for external coding agents and IDEs, ships hardened **VM-First Computer Use & Set-of-Mark Browser Use**, and delivers key **Self-Healing `/verify`**, **Web UI JLine Terminal Capture**, and **Gemini Fallback** enhancements.
+
+**MkPro 5.1.0** exposes its entire 15-agent software engineering team behind standard OpenAI Chat Completions, OpenAI Responses API, and Anthropic Messages protocols—verified live with **OpenAI Codex CLI (`0.174.0`)** in both Autonomous and Hybrid `:passthrough` modes—alongside full isolated virtual-desktop (`DISPLAY=:99`) automation, Set-of-Mark web browsing, interactive live VM screen control, and **764 passing JUnit 5 tests**.
+
+---
+
+## 🚀 Major Features & Architecture Enhancements
+
+### 1. 🔌 vLLM / OpenAI & Anthropic-Compatible API Gateway
+
+Expose `mkpro`'s Coordinator and 15 specialist agents—complete with tool execution, memory, and verification—to **OpenAI Codex CLI**, **Claude Code**, **Cursor**, **Cline**, **Open WebUI**, and official Python/Node SDKs. See **[docs/API_GATEWAY.md](docs/API_GATEWAY.md)** for full architecture, configuration flags, and client integration recipes.
+
+- **Dual-Protocol Endpoints & Streaming (`com.mkpro.api.protocol.*`)**:
+  - **OpenAI Chat Completions (`OpenAiChatAdapter`)**: `POST /v1/chat/completions` supporting sync JSON and SSE streaming (`stream: true`, `stream_options.include_usage`), multimodal inputs (`text`, `image_url`, `input_audio`), `reasoning_content` deltas, `tool_calls` yield, and `: keep-alive` heartbeats.
+  - **OpenAI Responses API (`OpenAiResponsesAdapter`)**: Native `POST /v1/responses` and `GET /v1/responses/{id}` built for **Codex CLI** and Responses SDKs, supporting structured `input` item arrays (`message`, `function_call`, `function_call_output`, `input_text`, `output_text`, `input_image`, `input_audio`), `instructions`, `tools`, `previous_response_id` state chaining, and typed SSE events (`response.created`, `response.output_item.added`, `response.reasoning_summary_text.delta/.done`, `response.output_text.delta/.done`, `response.function_call_arguments.delta/.done`, `response.completed`).
+  - **Anthropic Messages API (`AnthropicMessagesAdapter`)**: Native `POST /v1/messages` and zero-LLM-call `POST /v1/messages/count_tokens` built for **Claude Code** and Anthropic SDKs, implementing a strict SSE block state machine (`message_start`, `content_block_start`, `thinking_delta`, `text_delta`, `input_json_delta`, `content_block_stop`, `message_delta`, `message_stop`, `event: ping`). Automatically normalizes accidental `/v1/v1/` path prefixes.
+  - **Discovery, Health & Tokenization (`ModelsAndHealthAdapter`)**: `GET /v1/models`, `GET /v1/models/{id}`, open `GET /health` liveness/readiness probe (`200` / `503`), and fast local `POST /tokenize` estimator.
+- **Autonomous Single-Model & Hybrid `:passthrough` Modes (`VirtualModelRouter`, `ClientYieldToolBridge`)**:
+  - **Autonomous Mode (Default)**: `mkpro-auto`, `mkpro-<agent>` (e.g., `mkpro-coder`, `mkpro-architect`), and vendor/Codex/Claude aliases (`gpt-*`, `o1*`, `o3*`, `o4*`, `codex-*`, `claude-*`, `gemini-*`) run end-to-end server-side multi-agent orchestration and return a single synthesized response.
+  - **Hybrid Client-Tool Pass-Through Mode (`:passthrough` / `X-MkPro-Mode: passthrough`)**: Appending `:passthrough` (e.g., `mkpro-auto:passthrough`, `mkpro-coder:passthrough`) proxies client-declared JSON Schema tools into ADK tools via `ClientYieldToolBridge` alongside non-colliding read-only `mkPro` tools (`recall_memory`, `verify_fact`, `search_codebase`, `read_symbol_index`, `list_scripts`), cleanly halting execution to yield structured `tool_calls` / `function_call` / `tool_use` blocks back to the client.
+  - **Automatic Fast-Path Routing (`FAST_UTILITY`)**: Routes lightweight IDE/CLI background utility prompts (title generation, topic classification, short Haiku/non-coding calls) directly to `BaseLlm` without invoking multi-agent orchestration (overridable via `X-MkPro-Fast-Path`).
+- **Virtual-Thread Concurrency, Per-Turn Isolation & Session Continuity**:
+  - **Virtual-Thread HTTP Concurrency**: Both standalone `ApiGatewayServer` and shared `WebChatServer` execute HTTP requests on `Executors.newVirtualThreadPerTaskExecutor()`, guarded by a bounded turn semaphore (default max `8` concurrent turns; HTTP `429` + `Retry-After: 5` on overflow).
+  - **Per-Turn Context (`TurnExecutionContext`)**: Isolates approval policies, token usage rollups, modified file tracking, and immediate cancellation on SSE client disconnect across RxJava worker threads and delegated sub-agents.
+  - **Isolated Session & Response State (`SessionBridge`, `ResponseStateStore`)**: Runs API turns in a dedicated `InMemorySessionService` (`appName = "mkpro-api"`, 256-session LRU, 30-minute idle TTL) with message-prefix sticky matching, fork/rewind detection, explicit `X-MkPro-Session-Id` pinning, and a 1,024-entry `ResponseStateStore` (30-minute TTL) for `previous_response_id` chaining—never mutating interactive CLI or Web UI sessions.
+- **Headless Deployment, Security Policies & `/api-server` Command**:
+  - **Deployment Modes**: Launch standalone headless via `--headless --api [port]` (default `11435`, `--api-host`, `--api-key`, `--api-mode`, `--api-approval`), mount automatically on the shared `--web [port]` server (default `8080`), or manage live inside the CLI via **`/api-server [status|on|off|mode|approval]`** (`ApiServerCommand`).
+  - **Security & Approval Policies (`ApiAuthCorsFilter`, `ApprovalPolicy`)**: Loopback-first binding (`127.0.0.1`), constant-time `Bearer` / `x-api-key` auth, full CORS preflight handling, `16 MiB` payload limit (`413`), and deterministic headless tool policies (`auto_approve`, `read_only`, `fail_fast`) enforced across `EditApprovalService`, `MkProTools`, `ShellTools`, and `McpServerConnectTools`.
+- **Codex CLI `0.174.0` Profile Note (`~/.codex/mkpro.config.toml`)**:
+  - Verified with **OpenAI Codex CLI `0.174.0`** using a dedicated profile file (e.g., `~/.codex/mkpro.config.toml` or `~/.codex/config.toml`) configured with `model_provider = "mkpro"`, `wire_api = "responses"`, `base_url = "http://127.0.0.1:11435/v1"`, and `model = "mkpro-auto"` (Autonomous) or `model = "mkpro-auto:passthrough"` (Hybrid Pass-Through).
+
+---
+
+### 2. 🖥️ VM-First Computer Use & Set-of-Mark Browser Use
+
+Full GUI desktop automation and visually grounded web browsing executed safely on an isolated remote virtual display (`DISPLAY=:99`) with hardened zero-sudo provisioning, interactive Web UI viewport control, and comprehensive architecture docs in **[docs/COMPUTER_AND_BROWSER_USE.md](docs/COMPUTER_AND_BROWSER_USE.md)**.
+
+- **VM-First Sandbox & Rootless GUI Bootstrap Hardening (`VmDesktopSandbox`)**:
+  - Runs `Xvfb :99` (`1280×800×24`) + `openbox` over persistent `SshSessionManager` sessions (with an optional `local` `java.awt.Robot` fallback protected by an **8px 4-corner emergency failsafe**).
+  - **Rootless Zero-Sudo Provisioning**: Automatically falls back to extracting required `.deb` packages (`xvfb`, `openbox`, `libobt2v5`, `libobrender32v5`, `xdotool`, `libxdo3`, `maim`, `libslopy7.6`, `libglew2.2`, `scrot`, `xclip`) into `~/.local/mkpro_gui` via `apt-get download` + direct Ubuntu archive mirror fallback (`ports.ubuntu.com` for `arm64`/`aarch64`, `archive.ubuntu.com` for `amd64`) and `dpkg-deb -x`.
+  - **Hardened X11 Runtime**: Prepends `VM_GUI_ENV_EXPORTS` (`PATH`, `LD_LIBRARY_PATH`, `DISPLAY`) to every remote X11 command, verifies display readiness via `/tmp/.X11-unix/X99` socket checks, detaches background processes cleanly via `setsid`, and captures frames using a resilient `maim` → `scrot -o` → `import` chain.
+- **Visual Grounding (`ScreenGridAnnotator`)**:
+  - Renders resolution-independent **`0..1000` normalized coordinate grids**, high-contrast **red click crosshairs + action-label pills**, and color-coded **Set-of-Mark `[1..N]` bounding boxes** directly onto PNG captures, attaching post-action frames inline to `AgentManager.currentTurnMediaParts` for closed-loop Vision LLM feedback.
+- **Declarative Agent Tool Suites & `/computer` CLI**:
+  - **`ComputerUseTools` (`computer_use`)**: `computer_init_vm`, `computer_screenshot`, `computer_click`, `computer_move_or_drag`, `computer_type` (Base64 clipboard paste + `ctrl+v`), `computer_key`, `computer_scroll`, `computer_launch_app`.
+  - **`BrowserUseTools` (`browser_use`)**: Set-of-Mark DOM annotation (up to 80 visible interactive elements) with `browser_open`, `browser_snapshot`, `browser_act`, `browser_extract_markdown`, and `browser_close`.
+  - Registered in `ToolRegistry`, enabled by default for `Coder`, `SysAdmin`, `Tester`, and `UbuntuOps` in `teams/default.yaml`, and controllable interactively via **`/computer status|init|mode|screenshot|click|type|key|launch|open`** (`ComputerCommand`).
+- **Live VM Viewport & Interactive Click-Through in Web UI**:
+  - Added the **`🖥️ VM Screen`** modal to both the **Academic Research View (`/`)** and **Classic View (`/classic`)**, featuring live auto-refreshing frames, hovered normalized coordinate readouts, direct interactive click-through (`Left Click`, `Double Click`, `Right Click`, `Move Only`), mode switching, URL opening, text typing, key shortcuts, and scrolling backed by `/api/computer/*`.
+
+---
+
+### 3. 🛡️ Self-Healing Verify & Web UI Terminal Enhancements
+
+- **`VerifyCommand` (`/verify`) Wiring & Web UI Slash Palette**:
+  - Registered `VerifyCommand` in `MkPro.registerCommands()` and fixed subcommand argument parsing (`args[0]`) so `/verify on`, `/verify off`, `/verify status`, and `/verify run` execute reliably from both the CLI and Web UI.
+  - Moved `CommandRegistry` initialization earlier in `MkPro` startup and wired it directly into `WebChatServer` and `WebCommand` so `/api/command` has immediate access to every registered slash command.
+  - Added `/verify` and `/computer` quick action buttons and expanded autocomplete slash command palettes across both `academic_view.html` and `index.html`.
+- **JLine Terminal Output Capture in Web UI (`RestApiHandler`)**:
+  - Upgraded `/api/command` execution in `RestApiHandler` to bind a temporary dumb JLine `Terminal` writer alongside `System.out` under `MkPro.STDOUT_CAPTURE_LOCK`, ensuring commands that write to `context.getTerminal().writer()` return complete formatted output in the Web UI without race conditions.
+- **Gemini Direct HTTP Fallback Model Update**:
+  - Updated direct Gemini REST fallback endpoints in `VisionTool` and `AudioTranscriptionTool` from `gemini-2.0-flash` to **`gemini-2.5-flash`**.
+
+---
+
+## 🌐 New & Updated API Endpoints in v5.1.0
+
+| Method | Endpoint | Protocol / Scope | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/v1/models` & `/v1/models/{id}` | OpenAI / vLLM | Dynamic catalog of virtual models (`mkpro-auto`, `mkpro-auto:passthrough`, `mkpro-<agent>`) and configured provider models |
+| `POST` | `/v1/chat/completions` | OpenAI / vLLM | Sync & SSE streaming chat completions with `reasoning_content`, multimodal inputs, `tool_calls` yield, and usage rollups |
+| `POST` / `GET` | `/v1/responses` & `/v1/responses/{id}` | OpenAI Responses | Native Responses API for Codex CLI with typed SSE events, `function_call` yield, and `previous_response_id` state chaining |
+| `POST` | `/v1/messages` | Anthropic | Sync & strict SSE block streaming Messages API for Claude Code (`thinking_delta`, `text_delta`, `input_json_delta`, `tool_use`) |
+| `POST` | `/v1/messages/count_tokens` | Anthropic | Zero-LLM-call local token estimator across `system`, `messages`, `tools`, and image tile budgets |
+| `GET` | `/health` | Gateway Probe | Unauthenticated liveness/readiness health endpoint (`200 ok` / `503 degraded`) with active turn & mode telemetry |
+| `POST` | `/tokenize` | vLLM Utility | Fast local BPE-like token estimator accepting `prompt` or `messages` |
+| `GET` / `POST` | `/api/computer/*` | Web UI REST | VM/Local Computer Use control endpoints (`status`, `init`, `screenshot`, `action`) |
+
+---
+
+## ✅ Test Verification & Live Compatibility
+
+- **Automated Test Suite**: **764 JUnit 5 tests passing / 0 failures**, including comprehensive unit and HTTP wire-protocol contract coverage in `ApiGatewayUnitTest`, `ApiGatewayProtocolContractTest`, and updated `BrowserAndComputerUseTest`.
+- **Live End-to-End Verification**: Verified live against **OpenAI Codex CLI (`0.174.0`)** over `/v1/responses` in both **Autonomous mode** (`mkpro-auto`) and **Hybrid Pass-Through mode** (`mkpro-auto:passthrough`).
+
+---
+
+## 📦 Upgrade & Compatibility Notes
+
+- **Version Bump to `5.1.0`**: Updated `pom.xml`, `dependency-reduced-pom.xml`, and all **15 launcher scripts** (`mkpro.sh`, `mkpro.bat`, `mkpro-full.sh/.bat`, `mkpro-web.sh/.bat`, `mkpro-headless.sh/.bat`, `mkpro-scheduler.sh/.bat`, `mkpro-worker.sh/.bat`, `mkpro-mq-test.sh/.bat`, and `jlama-download.bat`) to target `target/mkpro-5.1.0.jar`.
+- **Java 21+ Required**: Fully backward-compatible with existing `config.properties`, team YAML files, and MapDB stores from v5.0.0; no manual migration required.
+- **Recommended Launch**:
+  - Standalone Headless API Gateway: `./mkpro.sh --headless --api 11435 --api-key=sk-mkpro-local`
+  - Interactive CLI + Web UI + Shared API Gateway (`:8080`): `./mkpro-web.sh` (Linux/macOS) or `mkpro-web.bat` (Windows)
+  - Full Stack (Web + API Gateway + Scheduler + Worker): `./mkpro-full.sh` or `mkpro-full.bat`
+
+---
+
 # MkPro v5.0.0 Release Notes
 
 **Release Type:** Major Release (`v5.0.0`)

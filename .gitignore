@@ -2,3 +2,9 @@ target/
 .mkpro/
 *.safetensors
 *.zip
+dependency-reduced-pom.xml
+commit_msg.txt
+*.log
+*.bak
+.DS_Store
+Thumbs.db

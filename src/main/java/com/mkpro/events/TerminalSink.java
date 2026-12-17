@@ -17,12 +17,12 @@ public class TerminalSink implements MkProEventListener {
     public void onEvent(MkProEvent event) {
         switch (event.getType()) {
             case ROUTING_DECISION -> {
-                System.out.println(CYAN + "[Fast-route → " + event.get("agent") +
+                System.out.println(CYAN + "[Direct-route → " + event.get("agent") +
                     " (" + event.get("confidence") + "% confidence, category: " + event.get("category") + ")]" + RESET);
             }
             case ROUTING_BELOW -> {
-                System.out.println(DIM + "[Markov: " + event.get("agent") +
-                    " " + event.get("confidence") + "% — below threshold, using Coordinator]" + RESET);
+                System.out.println(DIM + "[Router: " + event.get("agent") +
+                    " " + event.get("confidence") + "% — orchestrating via Coordinator]" + RESET);
             }
             case ROUTING_INACTIVE -> {
                 System.out.println(DIM + "[Markov: inactive (" + event.get("observations") +

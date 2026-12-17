@@ -97,7 +97,7 @@ public class ModelRegistry {
 
     private static void setDefaultModels() {
         GEMINI_MODELS = new ArrayList<>(Arrays.asList(
-            "gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"
+            "gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-decision-1"
         ));
         BEDROCK_MODELS = new ArrayList<>(Arrays.asList(
             "anthropic.claude-opus-5", "anthropic.claude-sonnet-5", "anthropic.claude-fable-5",

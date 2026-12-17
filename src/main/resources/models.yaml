@@ -8,6 +8,9 @@ gemini:
   # Pro Series (Advanced Reasoning & Multi-modal)
   - gemini-3.1-pro-preview                  # Frontier-class Pro preview with MCP support
 
+  # Decision & Zero-Token Routing Engine
+  - gemini-decision-1                       # Single forward-pass decision & routing model (0 output tokens)
+
 bedrock:
   # Anthropic Claude 5 Series
   - anthropic.claude-opus-5                  # Most capable — long-running agents, deep reasoning

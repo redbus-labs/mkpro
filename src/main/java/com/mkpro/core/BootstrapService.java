@@ -486,6 +486,7 @@ public class BootstrapService {
                 (MapDBVectorStore) context.getVectorStore(),
                 context.getEmbeddingService()
             );
+            am.setContext(context);
             context.setAgentManager(am);
             context.setAgentConfigs(context.getCentralMemory().getAllAgentConfigs());
 

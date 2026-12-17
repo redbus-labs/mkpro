@@ -570,6 +570,35 @@ public class ApiTurnExecutor {
                                 TurnExecutionContext turnCtx,
                                 Consumer<CanonicalDtos.TurnStreamEvent> sink,
                                 TurnCancellation cancellation) {
+        if (request != null && request.messages() != null) {
+            String lastUserText = "";
+            for (int i = request.messages().size() - 1; i >= 0; i--) {
+                CanonicalDtos.CanonicalMessage m = request.messages().get(i);
+                if ("user".equalsIgnoreCase(m.role()) && m.text() != null && !m.text().isBlank()) {
+                    lastUserText = m.text().trim();
+                    break;
+                }
+            }
+            if (!lastUserText.isBlank()) {
+                com.mkpro.routing.FastRouteEvaluator.EvaluationResult eval =
+                        com.mkpro.routing.FastRouteEvaluator.evaluate(lastUserText, context);
+                if (eval.shouldDirectDispatch && eval.targetAgent != null && isKnownSpecialist(eval.targetAgent, snap)) {
+                    turnCtx.setLastDelegatedAgent(eval.targetAgent);
+                    turnCtx.emitLiveEvent(CanonicalDtos.TurnStreamEvent.reasoningDelta(
+                            "[Direct-route -> " + eval.targetAgent + " (" + Math.round(eval.confidence * 100)
+                                    + "% via " + eval.reason + ")]\n"));
+                    RouteDecision directDecision = new RouteDecision(
+                            RouteDecision.TargetKind.SPECIALIST,
+                            eval.targetAgent,
+                            ApiGatewayConfig.GatewayMode.AUTONOMOUS,
+                            request.requestedModel(),
+                            "Direct-route (" + eval.reason + ") -> " + eval.targetAgent
+                    );
+                    runSpecialist(request, directDecision, resolved, snap, turnCtx, sink, cancellation);
+                    return;
+                }
+            }
+        }
         Runner apiRunner = getOrCreateCoordinatorRunner(snap);
         Content userContent = buildAdkUserContent(request, resolved);
         runAdkRunnerWithDeduplication(apiRunner, resolved, userContent, turnCtx, sink, cancellation);

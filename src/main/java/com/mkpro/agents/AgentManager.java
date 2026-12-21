@@ -8,6 +8,7 @@ import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.memory.BaseMemoryService;
 import com.google.adk.models.OllamaBaseLM;
 import com.google.adk.models.Gemini;
+import com.google.adk.models.GeminiDecision;
 import com.google.adk.models.BedrockBaseLM;
 import com.google.adk.models.AzureBaseLM;
 import com.google.adk.models.NvidiaBaseLM;
@@ -406,8 +407,11 @@ public class AgentManager {
                 case GEMINI:
                     String resolvedGeminiKey = resolveGeminiKey();
                     String geminiModel = (config.getModelName() != null && !config.getModelName().isBlank())
-                            ? config.getModelName()
+                            ? config.getModelName().trim()
                             : "gemini-2.5-flash";
+                    if (isGeminiDecisionModelName(geminiModel)) {
+                        return createGeminiDecisionLlm(geminiModel, resolvedGeminiKey);
+                    }
                     return Gemini.builder()
                             .apiKey(resolvedGeminiKey)
                             .modelName(geminiModel)
@@ -475,6 +479,40 @@ public class AgentManager {
         } catch (Exception ignored) {
         }
         return "gemini-api-key-placeholder";
+    }
+
+    /**
+     * Resolves a real configured Gemini API key (excluding placeholder values)
+     * for live Gemini Decision API evaluation. Returns null if no real key is configured.
+     */
+    public String resolveRealGeminiKey() {
+        String key = resolveGeminiKey();
+        if (key == null || key.isBlank() || "gemini-api-key-placeholder".equals(key)) {
+            return null;
+        }
+        return key;
+    }
+
+    public static boolean isGeminiDecisionModelName(String modelName) {
+        if (modelName == null) return false;
+        String trimmed = modelName.trim();
+        return trimmed.startsWith("gemini-decision-") || trimmed.startsWith("GeminiDecision|");
+    }
+
+    public static GeminiDecision createGeminiDecisionLlm(String modelName, String apiKey) {
+        String actualModel = (modelName != null && !modelName.isBlank()) ? modelName.trim() : GeminiDecision.DEFAULT_MODEL;
+        if (actualModel.contains("|")) {
+            String[] parts = actualModel.split("\\|", 2);
+            if (parts.length < 2 || parts[1].trim().isEmpty()) {
+                throw new IllegalArgumentException("Invalid GeminiDecision model format: " + modelName);
+            }
+            actualModel = parts[1].trim();
+        }
+        GeminiDecision.Builder builder = GeminiDecision.builder().modelName(actualModel);
+        if (apiKey != null && !apiKey.isBlank() && !"gemini-api-key-placeholder".equals(apiKey)) {
+            builder.apiKey(apiKey.trim());
+        }
+        return builder.build();
     }
 
     /**
@@ -881,13 +919,14 @@ public class AgentManager {
                 + "- You may analyze and answer questions about inline images/audio directly, or if you delegate to a specialist sub-agent, the inline attachments are automatically forwarded to them as well.";
             
             coordInstruction = com.mkpro.utils.InstructionSanitizer.sanitize(coordInstruction);
+            boolean coordPlanning = !(coordLlm instanceof GeminiDecision);
             LlmAgent coordinator = LlmAgent.builder()
                     .name("Coordinator")
                     .description("The main orchestrator agent.")
                     .instruction(coordInstruction)
                     .model(coordLlm)
                     .tools(coordinatorTools)
-                    .planning(true)
+                    .planning(coordPlanning)
                     .build();
             agents.add(coordinator);
 
@@ -1303,7 +1342,13 @@ public class AgentManager {
         agentName = resolveCodingSpecialist(agentName, userPrompt, projectContext);
         AgentManager.lastDelegatedAgent = agentName;
         AgentConfig config = agentConfigs != null ? agentConfigs.get(agentName) : null;
-        if (config == null) {
+        if (config == null && agentConfigs != null) {
+            config = agentConfigs.get("Coordinator");
+        }
+        if (config == null && agentConfigs != null) {
+            config = agentConfigs.get("default");
+        }
+        if (config == null || isGeminiDecisionModelName(config.getModelName())) {
             config = new AgentConfig(Provider.OLLAMA, "llama3");
         }
 
@@ -1342,6 +1387,121 @@ public class AgentManager {
         }
 
         return result;
+    }
+
+    /**
+     * Appends a directly-dispatched user/specialist turn pair into the active Coordinator
+     * session so subsequent multi-turn prompts (whether directly dispatched or orchestrated
+     * by Coordinator) retain complete conversational continuity.
+     */
+    public void recordDirectTurnInSession(Session session, String userPrompt, String agentName, String agentResponse) {
+        if (session == null || sessionService == null) {
+            return;
+        }
+        try {
+            Session activeSession = session;
+            if (session.sessionKey() != null) {
+                try {
+                    Session latest = sessionService.getSession(
+                            session.sessionKey(),
+                            com.google.adk.sessions.GetSessionConfig.builder().build()
+                    ).blockingGet();
+                    if (latest != null) {
+                        activeSession = latest;
+                    }
+                } catch (Exception ignored) {}
+            }
+            String invocationId = "direct-" + java.util.UUID.randomUUID().toString();
+            if (userPrompt != null && !userPrompt.isBlank()) {
+                List<Part> userParts = new ArrayList<>();
+                userParts.add(Part.fromText(userPrompt));
+                if (currentTurnMediaParts != null && !currentTurnMediaParts.isEmpty()) {
+                    userParts.addAll(currentTurnMediaParts);
+                }
+                Content userContent = Content.builder()
+                        .role("user")
+                        .parts(userParts)
+                        .build();
+                com.google.adk.events.Event userEvent = com.google.adk.events.Event.builder()
+                        .id(com.google.adk.events.Event.generateEventId())
+                        .invocationId(invocationId)
+                        .author("user")
+                        .content(userContent)
+                        .timestamp(System.currentTimeMillis())
+                        .build();
+                sessionService.appendEvent(activeSession, userEvent).blockingGet();
+            }
+            if (agentResponse != null && !agentResponse.isBlank()) {
+                String effectiveAuthor = (agentName != null && !agentName.isBlank()) ? agentName : "Coordinator";
+                Content modelContent = Content.builder()
+                        .role("model")
+                        .parts(List.of(Part.fromText(agentResponse)))
+                        .build();
+                com.google.adk.events.Event modelEvent = com.google.adk.events.Event.builder()
+                        .id(com.google.adk.events.Event.generateEventId())
+                        .invocationId(invocationId)
+                        .author(effectiveAuthor)
+                        .content(modelContent)
+                        .turnComplete(true)
+                        .timestamp(System.currentTimeMillis())
+                        .build();
+                sessionService.appendEvent(activeSession, modelEvent).blockingGet();
+            }
+        } catch (Exception ignored) {
+            // Best-effort session history sync; never fail a completed turn
+        }
+    }
+
+    /**
+     * Builds a recent multi-turn context window from the active session (excluding bulky tool payloads)
+     * for structured context isolation when querying GeminiDecision.
+     */
+    public List<String> extractRecentSessionSummary(Session session, int maxTurns) {
+        if (session == null || maxTurns <= 0) {
+            return Collections.emptyList();
+        }
+        try {
+            Session resolved = session;
+            if (sessionService != null && session.sessionKey() != null) {
+                Session fetched = sessionService.getSession(
+                        session.sessionKey(),
+                        com.google.adk.sessions.GetSessionConfig.builder().build()
+                ).blockingGet();
+                if (fetched != null) {
+                    resolved = fetched;
+                }
+            }
+            List<com.google.adk.events.Event> events = resolved.events();
+            if (events == null || events.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<String> turns = new ArrayList<>();
+            for (int i = events.size() - 1; i >= 0 && turns.size() < maxTurns; i--) {
+                com.google.adk.events.Event ev = events.get(i);
+                if (ev == null || ev.content().isEmpty()) continue;
+                Content c = ev.content().get();
+                if (c.parts().isEmpty()) continue;
+                StringBuilder sb = new StringBuilder();
+                for (Part p : c.parts().get()) {
+                    if (p.thought().orElse(false)) continue;
+                    p.text().ifPresent(t -> {
+                        if (!t.isBlank()) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(t.trim());
+                        }
+                    });
+                }
+                if (sb.length() == 0) continue;
+                String snippet = sb.length() > 280 ? sb.substring(0, 280) + "..." : sb.toString();
+                String roleLabel = "user".equalsIgnoreCase(c.role().orElse(ev.author()))
+                        ? "User"
+                        : (ev.author() != null && !ev.author().isBlank() ? ev.author() : "Assistant");
+                turns.add(0, "- " + roleLabel + ": " + snippet.replace('\n', ' '));
+            }
+            return turns;
+        } catch (Exception ignored) {
+            return Collections.emptyList();
+        }
     }
 
     private String executeSubAgent(AgentRequest request) {

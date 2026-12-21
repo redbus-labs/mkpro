@@ -20,12 +20,12 @@ public class WebSocketSink implements MkProEventListener {
 
         switch (event.getType()) {
             case ROUTING_DECISION -> {
-                webChatServer.broadcastRouting("Fast-route → " + event.get("agent") +
+                webChatServer.broadcastRouting("Direct-route → " + event.get("agent") +
                     " (" + event.get("confidence") + "% confidence, category: " + event.get("category") + ")");
             }
             case ROUTING_BELOW -> {
-                webChatServer.broadcastRouting("Markov: " + event.get("agent") +
-                    " " + event.get("confidence") + "% — below threshold, using Coordinator");
+                webChatServer.broadcastRouting("Router: " + event.get("agent") +
+                    " " + event.get("confidence") + "% — orchestrating via Coordinator");
             }
             case ROUTING_INACTIVE -> {
                 webChatServer.broadcastRouting("Markov: inactive (" + event.get("observations") +

@@ -300,40 +300,62 @@ class RestApiHandler {
             String modelStr = coordConfig != null && coordConfig.getModelName() != null ? coordConfig.getModelName() : "llama3";
             String sessId = mkproContext.getCurrentSession().id() != null ? mkproContext.getCurrentSession().id() : "default-session";
 
-            com.google.genai.types.Content content = com.google.genai.types.Content.fromParts(
-                new com.google.genai.types.Part[]{com.google.genai.types.Part.fromText(message)});
+            com.mkpro.routing.FastRouteEvaluator.EvaluationResult eval =
+                com.mkpro.routing.FastRouteEvaluator.evaluate(message, mkproContext);
+            boolean useDirectDispatch = eval.shouldDirectDispatch && eval.targetAgent != null
+                && mkproContext.getAgentManager() != null;
 
             StringBuilder responseText = new StringBuilder();
             long[] tokens = {0, 0, 0};
-            CountDownLatch latch = new CountDownLatch(1);
             AtomicReference<String> errorRef = new AtomicReference<>();
 
-            mkproContext.getRunner().runAsync(mkproContext.getCurrentSession().sessionKey(), content)
-                .blockingSubscribe(
-                    event -> {
-                        event.content().ifPresent(c -> {
-                            c.parts().ifPresent(parts -> {
-                                for (com.google.genai.types.Part part : parts) {
-                                    part.text().ifPresent(responseText::append);
-                                }
-                            });
-                        });
-                        event.usageMetadata().ifPresent(u -> {
-                            tokens[0] = u.promptTokenCount().orElse(0);
-                            tokens[1] = u.candidatesTokenCount().orElse(0);
-                            tokens[2] = u.totalTokenCount().orElse(0);
-                        });
-                    },
-                    error -> { errorRef.set(error.getMessage()); latch.countDown(); },
-                    latch::countDown
-                );
+            if (useDirectDispatch) {
+                try {
+                    if (mkproContext.getMarkovRouter() != null && eval.category != null) {
+                        mkproContext.getMarkovRouter().recordTransition(eval.category, null, eval.targetAgent);
+                    }
+                    String directOut = mkproContext.getAgentManager().executeDirectDispatch(eval.targetAgent, message, null);
+                    if (directOut != null) {
+                        responseText.append(directOut);
+                    }
+                    mkproContext.getAgentManager().recordDirectTurnInSession(
+                        mkproContext.getCurrentSession(), message, eval.targetAgent, responseText.toString());
+                } catch (Exception ex) {
+                    errorRef.set(ex.getMessage());
+                }
+            } else {
+                com.google.genai.types.Content content = com.google.genai.types.Content.fromParts(
+                    new com.google.genai.types.Part[]{com.google.genai.types.Part.fromText(message)});
+                CountDownLatch latch = new CountDownLatch(1);
 
-            latch.await(120, TimeUnit.SECONDS);
+                mkproContext.getRunner().runAsync(mkproContext.getCurrentSession().sessionKey(), content)
+                    .blockingSubscribe(
+                        event -> {
+                            event.content().ifPresent(c -> {
+                                c.parts().ifPresent(parts -> {
+                                    for (com.google.genai.types.Part part : parts) {
+                                        part.text().ifPresent(responseText::append);
+                                    }
+                                });
+                            });
+                            event.usageMetadata().ifPresent(u -> {
+                                tokens[0] = u.promptTokenCount().orElse(0);
+                                tokens[1] = u.candidatesTokenCount().orElse(0);
+                                tokens[2] = u.totalTokenCount().orElse(0);
+                            });
+                        },
+                        error -> { errorRef.set(error.getMessage()); latch.countDown(); },
+                        latch::countDown
+                    );
+
+                latch.await(120, TimeUnit.SECONDS);
+            }
+
             long duration = System.currentTimeMillis() - startTime;
             com.mkpro.CentralMemory cm = resolveCm();
 
             if (errorRef.get() != null) {
-                if (cm != null) {
+                if (!useDirectDispatch && cm != null) {
                     cm.saveAgentStat(new com.mkpro.models.AgentStat(
                         "Coordinator", providerStr, modelStr, duration, false,
                         finalMessage.length(), responseText.length(), tokens[0], tokens[1], tokens[2], sessId
@@ -344,7 +366,7 @@ class RestApiHandler {
             }
 
             boolean turnOk = !responseText.toString().contains("Error executing") && !responseText.toString().contains("FAILED");
-            if (cm != null) {
+            if (!useDirectDispatch && cm != null) {
                 cm.saveAgentStat(new com.mkpro.models.AgentStat(
                     "Coordinator", providerStr, modelStr, duration, turnOk,
                     finalMessage.length(), responseText.length(), tokens[0], tokens[1], tokens[2], sessId
@@ -464,12 +486,58 @@ class RestApiHandler {
             String modelStr = coordConfig != null && coordConfig.getModelName() != null ? coordConfig.getModelName() : "llama3";
             String sessId = mkproContext.getCurrentSession().id() != null ? mkproContext.getCurrentSession().id() : "default-session";
 
-            com.google.genai.types.Content content = com.google.genai.types.Content.fromParts(
-                new com.google.genai.types.Part[]{com.google.genai.types.Part.fromText(message)});
+            com.mkpro.routing.FastRouteEvaluator.EvaluationResult streamEval =
+                com.mkpro.routing.FastRouteEvaluator.evaluate(message, mkproContext);
+            boolean useDirectStream = streamEval.shouldDirectDispatch && streamEval.targetAgent != null
+                && mkproContext.getAgentManager() != null;
 
             AtomicBoolean first = new AtomicBoolean(true);
             StringBuilder responseBuilder = new StringBuilder();
             long[] tokens = {0, 0, 0};
+
+            if (useDirectStream) {
+                try {
+                    if (mkproContext.getMarkovRouter() != null && streamEval.category != null) {
+                        mkproContext.getMarkovRouter().recordTransition(streamEval.category, null, streamEval.targetAgent);
+                    }
+                    final String targetAgent = streamEval.targetAgent;
+                    mkproContext.getAgentManager().executeDirectDispatch(targetAgent, message, text -> {
+                        responseBuilder.append(text);
+                        try {
+                            if (first.compareAndSet(true, false)) {
+                                String startEvent = "data: " + mapper.writeValueAsString(
+                                    Map.of("type", "stream_start", "agent", targetAgent)) + "\n\n";
+                                os.write(startEvent.getBytes(StandardCharsets.UTF_8));
+                                os.flush();
+                            }
+                            String chunkEvent = "data: " + mapper.writeValueAsString(
+                                Map.of("type", "chunk", "text", text)) + "\n\n";
+                            os.write(chunkEvent.getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                        } catch (IOException ignored) {}
+                    });
+                    mkproContext.getAgentManager().recordDirectTurnInSession(
+                        mkproContext.getCurrentSession(), message, targetAgent, responseBuilder.toString());
+                    com.mkpro.agents.AgentManager.lastDelegatedAgent = null;
+                    String endEvent = "data: " + mapper.writeValueAsString(
+                        Map.of("type", "stream_end")) + "\n\n";
+                    os.write(endEvent.getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    os.close();
+                } catch (Exception err) {
+                    try {
+                        String errEvent = "data: " + mapper.writeValueAsString(
+                            Map.of("type", "error", "message", err.getMessage() != null ? err.getMessage() : "Direct dispatch error")) + "\n\n";
+                        os.write(errEvent.getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                        os.close();
+                    } catch (IOException ignored) {}
+                }
+                return;
+            }
+
+            com.google.genai.types.Content content = com.google.genai.types.Content.fromParts(
+                new com.google.genai.types.Part[]{com.google.genai.types.Part.fromText(message)});
 
             mkproContext.getRunner().runAsync(mkproContext.getCurrentSession().sessionKey(), content)
                 .blockingSubscribe(

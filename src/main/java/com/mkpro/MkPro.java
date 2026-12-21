@@ -452,6 +452,51 @@ public class MkPro {
                 com.mkpro.agents.AgentManager.currentTurnMediaParts.add(imagePart);
             }
 
+            // Fast-route / GeminiDecision evaluation prior to Coordinator turn
+            String line = text;
+            if (context.getCentralMemory() != null && line.contains("@")) {
+                line = context.getCentralMemory().resolveNoteMentions(line);
+            }
+            com.mkpro.routing.FastRouteEvaluator.EvaluationResult imgEval =
+                com.mkpro.routing.FastRouteEvaluator.evaluate(line, context);
+
+            StringBuilder responseBuilder = new StringBuilder();
+            java.util.concurrent.atomic.AtomicBoolean firstChunk = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            if (imgEval.shouldDirectDispatch && imgEval.targetAgent != null && context.getAgentManager() != null) {
+                String targetAgent = imgEval.targetAgent;
+                if (context.getEventBus() != null) {
+                    String catLabel = imgEval.evaluatedByDecisionModel && imgEval.category != null
+                        ? (imgEval.category.name() + " via gemini-decision-1")
+                        : (imgEval.category != null ? imgEval.category.name() : "GENERAL");
+                    context.getEventBus().emit(com.mkpro.events.MkProEvent.routing(
+                        targetAgent, String.valueOf((int)(imgEval.confidence * 100)), catLabel));
+                }
+                com.mkpro.models.AgentConfig targetCfg = context.getAgentConfigs().get(targetAgent);
+                if (targetCfg == null) targetCfg = context.getAgentConfigs().get("Coordinator");
+                final String directModel = targetCfg != null ? targetCfg.getModelName() : "llama3";
+                try {
+                    context.getAgentManager().executeDirectDispatch(targetAgent, line, t -> {
+                        if (firstChunk.compareAndSet(false, true) && context.getEventBus() != null) {
+                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamStart(targetAgent, directModel));
+                        }
+                        responseBuilder.append(t);
+                        if (context.getEventBus() != null) {
+                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk(t));
+                        }
+                    });
+                    context.getAgentManager().recordDirectTurnInSession(
+                        context.getCurrentSession(), line, targetAgent, responseBuilder.toString());
+                } finally {
+                    com.mkpro.agents.AgentManager.currentTurnMediaParts.clear();
+                    if (context.getEventBus() != null) {
+                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamEnd());
+                    }
+                }
+                return;
+            }
+
+            parts.set(0, com.google.genai.types.Part.fromText(line));
             com.google.genai.types.Content message = com.google.genai.types.Content.builder()
                 .role("user")
                 .parts(parts)
@@ -461,9 +506,6 @@ public class MkPro {
             com.mkpro.models.AgentConfig coordConfig = context.getAgentConfigs().get("Coordinator");
             String model = coordConfig != null ? coordConfig.getModelName() : "llama3";
             String agent = "Coordinator";
-
-            StringBuilder responseBuilder = new StringBuilder();
-            java.util.concurrent.atomic.AtomicBoolean firstChunk = new java.util.concurrent.atomic.AtomicBoolean(false);
 
             context.getRunner().runAsync(context.getCurrentSession().sessionKey(), message)
                 .blockingSubscribe(event -> {
@@ -534,30 +576,48 @@ public class MkPro {
             String sender = context.getWebChatServer() != null ? context.getWebChatServer().getLastWebSender() : "web";
             context.getActionLogger().log("USER@" + sender, text);
 
-            // Fast-route evaluation prior to Coordinator turn (same as TerminalUI)
+            // Fast-route / GeminiDecision evaluation prior to Coordinator turn (same as TerminalUI)
             String line = text;
+            if (context.getCentralMemory() != null && line.contains("@")) {
+                line = context.getCentralMemory().resolveNoteMentions(line);
+            }
             com.mkpro.routing.FastRouteEvaluator.EvaluationResult eval =
                 com.mkpro.routing.FastRouteEvaluator.evaluate(line, context);
 
+            boolean useDirectSpecialistDispatch = false;
+            String routedAgent = null;
+
             if (eval.shouldDirectDispatch && eval.targetAgent != null) {
                 String targetAgent = eval.targetAgent;
+                routedAgent = targetAgent;
+                useDirectSpecialistDispatch = (context.getAgentManager() != null);
                 if (context.getEventBus() != null) {
                     if ("direct_keyword_match".equals(eval.reason)) {
                         context.getEventBus().emit(com.mkpro.events.MkProEvent.routingKeywords(targetAgent));
                     } else if (eval.category != null) {
+                        String catLabel = eval.evaluatedByDecisionModel
+                            ? (eval.category.name() + " via gemini-decision-1")
+                            : eval.category.name();
                         context.getEventBus().emit(com.mkpro.events.MkProEvent.routing(
-                            targetAgent, String.valueOf((int)(eval.confidence * 100)), eval.category.name()));
+                            targetAgent, String.valueOf((int)(eval.confidence * 100)), catLabel));
                     }
                 }
                 if (context.getMarkovRouter() != null && eval.category != null) {
                     context.getMarkovRouter().recordTransition(eval.category, null, targetAgent);
                 }
-                String guidance = eval.formatRoutingGuidance();
-                if (guidance != null) {
-                    line = line + "\n\n" + guidance;
+                if (!useDirectSpecialistDispatch) {
+                    String guidance = eval.formatRoutingGuidance();
+                    if (guidance != null) {
+                        line = line + "\n\n" + guidance;
+                    }
                 }
             } else {
-                if (context.getMarkovRouter() != null && context.getMarkovRouter().getTotalObservations() > 20) {
+                if (eval.evaluatedByDecisionModel) {
+                    if (context.getEventBus() != null) {
+                        context.getEventBus().emit(com.mkpro.events.MkProEvent.routingBelow(
+                            "Coordinator", String.valueOf((int)(eval.confidence * 100))));
+                    }
+                } else if (context.getMarkovRouter() != null && context.getMarkovRouter().getTotalObservations() > 20) {
                     com.mkpro.routing.IntentClassifier intentClassifier = new com.mkpro.routing.IntentClassifier();
                     intentClassifier.setLearnedPatterns(context.getMarkovRouter().getLearnedPatterns());
                     double intentConfidence = intentClassifier.classifyWithConfidence(line);
@@ -586,6 +646,18 @@ public class MkPro {
             com.mkpro.models.AgentConfig coordConfig = context.getAgentConfigs().get("Coordinator");
             String model = coordConfig != null ? coordConfig.getModelName() : "llama3";
             String agent = "Coordinator";
+            if (useDirectSpecialistDispatch && routedAgent != null) {
+                agent = routedAgent;
+                com.mkpro.models.AgentConfig routedCfg = context.getAgentConfigs().get(routedAgent);
+                if (routedCfg != null && routedCfg.getModelName() != null) {
+                    model = routedCfg.getModelName();
+                }
+            }
+            final String displayAgent = agent;
+            final String displayModel = model;
+            final String finalLine = line;
+            final boolean directMode = useDirectSpecialistDispatch && routedAgent != null;
+            final String directTarget = routedAgent;
 
             StringBuilder responseBuilder = new StringBuilder();
             java.util.concurrent.atomic.AtomicBoolean firstChunk = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -599,81 +671,118 @@ public class MkPro {
                 webStreamMonitor = null;
             }
 
-            context.getRunner().runAsync(context.getCurrentSession().sessionKey(), message)
-                .blockingSubscribe(event -> {
-                    event.content().ifPresent(content -> {
-                        content.parts().ifPresent(parts -> {
-                            for (com.google.genai.types.Part part : parts) {
-                                part.text().ifPresent(t -> {
-                                    if (firstChunk.compareAndSet(false, true)) {
-                                        // Check if delegation happened
-                                        String delegated = com.mkpro.agents.AgentManager.lastDelegatedAgent;
-                                        if (context.getEventBus() != null) {
-                                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamStart(
-                                                delegated != null ? delegated : agent, model));
-                                        }
-                                    }
-                                    responseBuilder.append(t);
-                                    if (webStreamMonitor != null) webStreamMonitor.onChunk(t);
-                                    if (context.getEventBus() != null) {
-                                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk(t));
-                                    }
-                                });
-                            }
-                        });
-                    });
-                }, error -> {
-                    com.mkpro.CentralMemory.activeTurnTaskIds.clear();
-                    if (context.getEventBus() != null) {
-                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk("\n\n[Error: " + error.getMessage() + "]"));
-                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamEnd());
-                    }
-                }, () -> {
-                    boolean turnOk = !responseBuilder.toString().contains("Error executing") && !responseBuilder.toString().contains("FAILED");
-                    if (context.getCentralMemory() != null) context.getCentralMemory().completeActiveTurnTasks(turnOk);
-                    if (context.getEventBus() != null) {
-                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamEnd());
-                    }
-                    
-                    // Stream knowledge monitor: end
-                    if (webStreamMonitor != null) webStreamMonitor.onStreamEnd();
+            Runnable completeWebPostProcessing = () -> {
+                boolean turnOk = !responseBuilder.toString().contains("Error executing") && !responseBuilder.toString().contains("FAILED");
+                if (context.getCentralMemory() != null) context.getCentralMemory().completeActiveTurnTasks(turnOk);
+                if (context.getEventBus() != null) {
+                    context.getEventBus().emit(com.mkpro.events.MkProEvent.streamEnd());
+                }
 
-                    // Log response
-                    if (responseBuilder.length() > 0) {
-                        String delegated = com.mkpro.agents.AgentManager.lastDelegatedAgent;
+                // Stream knowledge monitor: end
+                if (webStreamMonitor != null) webStreamMonitor.onStreamEnd();
+
+                if (directMode) {
+                    context.getAgentManager().recordDirectTurnInSession(
+                        context.getCurrentSession(), finalLine, directTarget, responseBuilder.toString());
+                }
+
+                // Log response
+                if (responseBuilder.length() > 0) {
+                    String delegated = directMode ? directTarget : com.mkpro.agents.AgentManager.lastDelegatedAgent;
+                    if (!directMode) {
                         String loggedResponse = responseBuilder.toString();
                         if (delegated != null) {
                             loggedResponse = ">> Delegating to " + delegated + "...\n" + loggedResponse;
                         }
                         context.getActionLogger().log("Coordinator", loggedResponse);
+                    }
 
-                        // Maker: observe turn result + record tool usage
-                        if (context.getMakerEnabled() != null && context.getMakerEnabled().get() && context.getMakerLoop() != null) {
-                            String agentUsed = delegated != null ? delegated : "Coordinator";
-                            String response = responseBuilder.toString();
-                            java.util.List<String> toolsDetected = new java.util.ArrayList<>();
+                    // Maker: observe turn result + record tool usage
+                    if (context.getMakerEnabled() != null && context.getMakerEnabled().get() && context.getMakerLoop() != null) {
+                        String agentUsed = delegated != null ? delegated : "Coordinator";
+                        String response = responseBuilder.toString();
+                        java.util.List<String> toolsDetected = new java.util.ArrayList<>(com.mkpro.agents.AgentManager.lastToolsUsed);
+                        com.mkpro.agents.AgentManager.lastToolsUsed.clear();
+                        if (toolsDetected.isEmpty()) {
                             if (response.contains("[Shell]") || response.contains("run_shell")) toolsDetected.add("shell");
                             if (response.contains("file_write") || response.contains("Saved") || response.contains("saved")) toolsDetected.add("file_write");
                             if (response.contains("file_read") || response.contains("[VectorSearch]")) toolsDetected.add("file_read");
                             if (response.contains("[FetchURL]")) toolsDetected.add("fetch_url");
                             if (response.contains("[Memory]")) toolsDetected.add("central_memory");
                             if (response.contains("[Index]")) toolsDetected.add("index_codebase");
-
-                            boolean success = !response.contains("Error executing") && !response.contains("FAILED");
-                            context.getMakerLoop().onTurnComplete(agentUsed, toolsDetected, success, response);
-
-                            // Layer 2: record agent→tool transitions
-                            if (!toolsDetected.isEmpty() && context.getMarkovRouter() != null) {
-                                com.mkpro.routing.IntentClassifier.TaskCategory cat = context.getMakerLoop().getCurrentGoal() != null
-                                    ? context.getMakerLoop().getCurrentGoal().getCategory()
-                                    : com.mkpro.routing.IntentClassifier.TaskCategory.GENERAL;
-                                context.getMarkovRouter().recordToolUsage(agentUsed, cat, toolsDetected);
-                            }
                         }
 
-                        com.mkpro.agents.AgentManager.lastDelegatedAgent = null;
+                        boolean success = !response.contains("Error executing") && !response.contains("FAILED");
+                        context.getMakerLoop().onTurnComplete(agentUsed, toolsDetected, success, response);
+
+                        // Layer 2: record agent→tool transitions
+                        if (!toolsDetected.isEmpty() && context.getMarkovRouter() != null) {
+                            com.mkpro.routing.IntentClassifier.TaskCategory cat = context.getMakerLoop().getCurrentGoal() != null
+                                ? context.getMakerLoop().getCurrentGoal().getCategory()
+                                : com.mkpro.routing.IntentClassifier.TaskCategory.GENERAL;
+                            context.getMarkovRouter().recordToolUsage(agentUsed, cat, toolsDetected);
+                        }
                     }
-                });
+
+                    com.mkpro.agents.AgentManager.lastDelegatedAgent = null;
+                    com.mkpro.agents.AgentManager.lastToolsUsed.clear();
+                }
+            };
+
+            if (directMode) {
+                try {
+                    context.getAgentManager().executeDirectDispatch(directTarget, finalLine, t -> {
+                        if (firstChunk.compareAndSet(false, true)) {
+                            if (context.getEventBus() != null) {
+                                context.getEventBus().emit(com.mkpro.events.MkProEvent.streamStart(displayAgent, displayModel));
+                            }
+                        }
+                        responseBuilder.append(t);
+                        if (webStreamMonitor != null) webStreamMonitor.onChunk(t);
+                        if (context.getEventBus() != null) {
+                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk(t));
+                        }
+                    });
+                    completeWebPostProcessing.run();
+                } catch (Exception err) {
+                    com.mkpro.CentralMemory.activeTurnTaskIds.clear();
+                    if (context.getEventBus() != null) {
+                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk("\n\n[Error: " + err.getMessage() + "]"));
+                        context.getEventBus().emit(com.mkpro.events.MkProEvent.streamEnd());
+                    }
+                }
+            } else {
+                context.getRunner().runAsync(context.getCurrentSession().sessionKey(), message)
+                    .blockingSubscribe(event -> {
+                        event.content().ifPresent(content -> {
+                            content.parts().ifPresent(parts -> {
+                                for (com.google.genai.types.Part part : parts) {
+                                    part.text().ifPresent(t -> {
+                                        if (firstChunk.compareAndSet(false, true)) {
+                                            // Check if delegation happened
+                                            String delegated = com.mkpro.agents.AgentManager.lastDelegatedAgent;
+                                            if (context.getEventBus() != null) {
+                                                context.getEventBus().emit(com.mkpro.events.MkProEvent.streamStart(
+                                                    delegated != null ? delegated : displayAgent, displayModel));
+                                            }
+                                        }
+                                        responseBuilder.append(t);
+                                        if (webStreamMonitor != null) webStreamMonitor.onChunk(t);
+                                        if (context.getEventBus() != null) {
+                                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk(t));
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    }, error -> {
+                        com.mkpro.CentralMemory.activeTurnTaskIds.clear();
+                        if (context.getEventBus() != null) {
+                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamChunk("\n\n[Error: " + error.getMessage() + "]"));
+                            context.getEventBus().emit(com.mkpro.events.MkProEvent.streamEnd());
+                        }
+                    }, completeWebPostProcessing::run);
+            }
         } catch (Exception e) {
             com.mkpro.CentralMemory.activeTurnTaskIds.clear();
             if (context.getWebChatServer() != null) {

@@ -330,6 +330,18 @@ public class RabbitMqWorkerService {
             String agentName = (task.getTargetAgent() != null && !task.getTargetAgent().isBlank())
                     ? task.getTargetAgent()
                     : "Coordinator";
+            if (!"Coordinator".equalsIgnoreCase(agentName) && context.getAgentManager() != null) {
+                String out = context.getAgentManager().executeDirectDispatch(agentName, task.getPrompt(), null);
+                return out != null ? out.trim() : "";
+            }
+            if (context.getAgentManager() != null) {
+                com.mkpro.routing.FastRouteEvaluator.EvaluationResult eval =
+                        com.mkpro.routing.FastRouteEvaluator.evaluate(task.getPrompt(), context);
+                if (eval.shouldDirectDispatch && eval.targetAgent != null) {
+                    String out = context.getAgentManager().executeDirectDispatch(eval.targetAgent, task.getPrompt(), null);
+                    return out != null ? out.trim() : "";
+                }
+            }
             SessionKey sessionKey = new SessionKey("mkpro", agentName, sessionId);
             Session session = null;
             try {

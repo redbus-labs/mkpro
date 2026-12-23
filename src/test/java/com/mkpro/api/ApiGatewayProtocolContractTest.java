@@ -311,6 +311,79 @@ class ApiGatewayProtocolContractTest {
         }
 
         @Test
+        @DisplayName("GET /v1/models?client_version=0.174.0 returns Codex ModelsResponse catalog while GET /v1/models preserves OpenAI list")
+        void listModelsSupportsCodexClientVersionDiscovery() throws Exception {
+            HttpResponse<String> codexResp = get("/v1/models?client_version=0.174.0",
+                    "Authorization", "Bearer " + TEST_API_KEY);
+            assertEquals(200, codexResp.statusCode());
+
+            JsonNode codexRoot = MAPPER.readTree(codexResp.body());
+            assertTrue(codexRoot.path("models").isArray(), "Expected Codex 'models' array");
+            assertFalse(codexRoot.has("data"), "Codex catalog should not use OpenAI 'data' wrapper");
+
+            JsonNode mkproAuto = null;
+            JsonNode mkproAutoPassthrough = null;
+            for (JsonNode m : codexRoot.path("models")) {
+                String slug = m.path("slug").asText();
+                if ("mkpro-auto".equals(slug)) {
+                    mkproAuto = m;
+                } else if ("mkpro-auto:passthrough".equals(slug)) {
+                    mkproAutoPassthrough = m;
+                }
+                if (slug.startsWith("mkpro-")) {
+                    assertEquals("list", m.path("visibility").asText());
+                } else {
+                    assertEquals("hide", m.path("visibility").asText());
+                }
+                String baseInstructions = m.path("base_instructions").asText();
+                assertFalse(baseInstructions.isBlank(), "Expected non-empty base_instructions for " + slug);
+                assertTrue(m.path("model_messages").isObject(), "Expected model_messages object for " + slug);
+                assertEquals(baseInstructions,
+                        m.path("model_messages").path("instructions_template").asText(),
+                        "Expected model_messages.instructions_template to match base_instructions for " + slug);
+            }
+
+            assertNotNull(mkproAuto, "Codex catalog must contain mkpro-auto");
+            assertEquals("mkPro Auto", mkproAuto.path("display_name").asText());
+            assertTrue(mkproAuto.path("base_instructions").asText().contains("autonomous multi-agent"));
+            assertEquals(mkproAuto.path("base_instructions").asText(),
+                    mkproAuto.path("model_messages").path("instructions_template").asText());
+            assertEquals("list", mkproAuto.path("visibility").asText());
+            assertEquals(0, mkproAuto.path("priority").asInt());
+            assertTrue(mkproAuto.path("supported_in_api").asBoolean());
+            assertEquals("medium", mkproAuto.path("default_reasoning_level").asText());
+            assertEquals("unified_exec", mkproAuto.path("shell_type").asText());
+            assertEquals("tokens", mkproAuto.path("truncation_policy").path("mode").asText());
+            assertEquals(10000, mkproAuto.path("truncation_policy").path("limit").asInt());
+            assertEquals(3, mkproAuto.path("supported_reasoning_levels").size());
+            assertEquals("low", mkproAuto.path("supported_reasoning_levels").get(0).path("effort").asText());
+            assertEquals("medium", mkproAuto.path("supported_reasoning_levels").get(1).path("effort").asText());
+            assertEquals("high", mkproAuto.path("supported_reasoning_levels").get(2).path("effort").asText());
+            assertEquals(2, mkproAuto.path("input_modalities").size());
+            assertEquals("text", mkproAuto.path("input_modalities").get(0).asText());
+            assertEquals("image", mkproAuto.path("input_modalities").get(1).asText());
+            assertTrue(mkproAuto.path("context_window").asInt() > 0);
+            assertEquals(95, mkproAuto.path("effective_context_window_percent").asInt());
+
+            assertNotNull(mkproAutoPassthrough, "Codex catalog must contain mkpro-auto:passthrough");
+            assertEquals("mkPro Auto (Passthrough)", mkproAutoPassthrough.path("display_name").asText());
+            assertTrue(mkproAutoPassthrough.path("base_instructions").asText().contains("tool-passthrough"));
+            assertEquals(mkproAutoPassthrough.path("base_instructions").asText(),
+                    mkproAutoPassthrough.path("model_messages").path("instructions_template").asText());
+            assertEquals("list", mkproAutoPassthrough.path("visibility").asText());
+            assertEquals(1, mkproAutoPassthrough.path("priority").asInt());
+
+            // Without client_version, standard OpenAI/vLLM list format must be preserved
+            HttpResponse<String> openAiResp = get("/v1/models",
+                    "Authorization", "Bearer " + TEST_API_KEY);
+            assertEquals(200, openAiResp.statusCode());
+            JsonNode openAiRoot = MAPPER.readTree(openAiResp.body());
+            assertEquals("list", openAiRoot.path("object").asText());
+            assertTrue(openAiRoot.path("data").isArray());
+            assertFalse(openAiRoot.has("models"));
+        }
+
+        @Test
         @DisplayName("GET /v1/models/mkpro-auto returns 200 and unknown model returns 404")
         void getModelKnownAndUnknown() throws Exception {
             HttpResponse<String> known = get("/v1/models/mkpro-auto", "Authorization", "Bearer " + TEST_API_KEY);

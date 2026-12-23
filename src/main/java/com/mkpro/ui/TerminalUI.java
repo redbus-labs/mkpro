@@ -570,23 +570,6 @@ public class TerminalUI {
             }
         }
 
-        System.out.println();
-        
-        // Symmetrical REDBUS ASCII block with bright white background (107) and bold bright red text (1;91)
-                String[] redBusLines = {
-            "                       ██╗██████╗                      ",
-            " ██████╗ ██████╗  ███████║██╔══██╗██╗   ██╗███████╗    ",
-            " ██╔══██╗██╔═══██╗██╔══██║██████╔╝██║   ██║██╔════╝    ",
-            " ██║  ╚═╝███████╔╝██║  ██║██╔══██╗██║   ██║╚██████╗    ",
-            " ██║     ██╔════╝ ╚██████║██████╔╝╚██████╔╝╚════██║    ",
-            " ╚═╝     ╚██████╗  ╚═════╝╚═════╝  ╚═════╝ ███████╔╝   "
-        };
-        
-        String ANSI_RED_ON_WHITE = "\u001b[1;91;107m";
-        for (String line : redBusLines) {
-            System.out.println(ANSI_RED_ON_WHITE + line + ANSI_RESET);
-        }
-
         System.out.println(ANSI_WHITE + "  Built by " + ANSI_RED + ANSI_BOLD + "redBus" + ANSI_RESET + ANSI_WHITE + " Engineering " + ANSI_RESET);
         System.out.println();
 

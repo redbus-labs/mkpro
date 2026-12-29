@@ -31,7 +31,12 @@ public class MkProEvent {
         KNOWLEDGE_UPDATE,    // Scheduler refreshed a topic
         EDIT_PROPOSAL,       // File edit awaiting approval (carries EditProposal)
         EDIT_APPROVED,       // Edit was approved
-        EDIT_REJECTED        // Edit was rejected
+        EDIT_REJECTED,       // Edit was rejected
+        COMPUTER_ACTION_PROPOSAL, // Local computer action awaiting explicit approval
+        COMPUTER_ACTION_APPROVED, // Computer action approved
+        COMPUTER_ACTION_REJECTED, // Computer action rejected or timed out
+        COMPUTER_FRAME,           // New captured desktop/browser frame metadata
+        COMPUTER_CONTROL_STATE    // Kill-switch / pause / mode control state transition
     }
 
     private final Type type;
@@ -191,5 +196,50 @@ public class MkProEvent {
 
     public static MkProEvent editRejected(String proposalId, String path) {
         return new MkProEvent(Type.EDIT_REJECTED, Map.of("id", proposalId, "path", path));
+    }
+
+    public static MkProEvent computerActionProposal(String id, String mode, String backend, String action, String target) {
+        Map<String, String> map = new HashMap<>();
+        map.put("id", id != null ? id : "");
+        map.put("mode", mode != null ? mode : "");
+        map.put("backend", backend != null ? backend : "");
+        map.put("action", action != null ? action : "");
+        map.put("target", target != null ? target : "");
+        return new MkProEvent(Type.COMPUTER_ACTION_PROPOSAL, Collections.unmodifiableMap(map));
+    }
+
+    public static MkProEvent computerActionApproved(String id, String action) {
+        Map<String, String> map = new HashMap<>();
+        map.put("id", id != null ? id : "");
+        map.put("action", action != null ? action : "");
+        return new MkProEvent(Type.COMPUTER_ACTION_APPROVED, Collections.unmodifiableMap(map));
+    }
+
+    public static MkProEvent computerActionRejected(String id, String action, String reason) {
+        Map<String, String> map = new HashMap<>();
+        map.put("id", id != null ? id : "");
+        map.put("action", action != null ? action : "");
+        map.put("reason", reason != null ? reason : "");
+        return new MkProEvent(Type.COMPUTER_ACTION_REJECTED, Collections.unmodifiableMap(map));
+    }
+
+    public static MkProEvent computerFrame(String mode, String backend, String screenshotPath, String action,
+                                           int width, int height, double diffPercent) {
+        Map<String, String> map = new HashMap<>();
+        map.put("mode", mode != null ? mode : "");
+        map.put("backend", backend != null ? backend : "");
+        map.put("screenshotPath", screenshotPath != null ? screenshotPath : "");
+        map.put("action", action != null ? action : "");
+        map.put("width", String.valueOf(width));
+        map.put("height", String.valueOf(height));
+        map.put("diffPercent", String.format(java.util.Locale.ROOT, "%.2f", diffPercent));
+        return new MkProEvent(Type.COMPUTER_FRAME, Collections.unmodifiableMap(map));
+    }
+
+    public static MkProEvent computerControlState(String state, String reason) {
+        Map<String, String> map = new HashMap<>();
+        map.put("state", state != null ? state : "");
+        map.put("reason", reason != null ? reason : "");
+        return new MkProEvent(Type.COMPUTER_CONTROL_STATE, Collections.unmodifiableMap(map));
     }
 }

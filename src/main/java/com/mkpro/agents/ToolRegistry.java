@@ -149,7 +149,7 @@ public class ToolRegistry {
         toolCache.put("ssh_disconnect", List.of(SshTools.createDisconnectTool()));
         toolCache.put("ssh_status", List.of(SshTools.createStatusTool()));
 
-        // VM-First & Local Fallback Computer Use tool suite
+        // VM-First, Docker & Local Computer Use tool suite (12 tools)
         List<BaseTool> computerSuite = ComputerUseTools.createSuite();
         toolCache.put("computer", computerSuite);
         toolCache.put("computer_use", computerSuite);
@@ -161,6 +161,10 @@ public class ToolRegistry {
         toolCache.put("computer_key", List.of(ComputerUseTools.createKeyTool()));
         toolCache.put("computer_scroll", List.of(ComputerUseTools.createScrollTool()));
         toolCache.put("computer_launch_app", List.of(ComputerUseTools.createLaunchAppTool()));
+        toolCache.put("computer_wait", List.of(ComputerUseTools.createWaitTool()));
+        toolCache.put("computer_window", List.of(ComputerUseTools.createWindowTool()));
+        toolCache.put("computer_inspect_ui", List.of(ComputerUseTools.createInspectUiTool()));
+        toolCache.put("computer_macro", List.of(ComputerUseTools.createMacroTool()));
 
         // Set-of-Mark (SoM) Browser Use tool suite
         List<BaseTool> browserSuite = BrowserUseTools.createSuite();

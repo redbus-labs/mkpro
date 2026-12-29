@@ -125,6 +125,14 @@ class RestApiHandler {
             case "/api/computer/init":
             case "/api/computer/screenshot":
             case "/api/computer/action":
+            case "/api/computer/stop":
+            case "/api/computer/resume":
+            case "/api/computer/control":
+            case "/api/computer/windows":
+            case "/api/computer/inspect":
+            case "/api/computer/macros":
+            case "/api/computer/approve":
+            case "/api/computer/reject":
                 handleComputerApi(exchange, path, exchange.getRequestMethod()); return true;
             case "/api/tasks":
                 handleTasksApi(exchange); return true;
@@ -1627,8 +1635,196 @@ class RestApiHandler {
     // Computer Use / VM Desktop Sandbox API Handlers
     // ========================================================================
 
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        return java.security.MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    /**
+     * Checks whether an HTTP Origin header is cross-site relative to the server's Host/port.
+     */
+    static boolean isCrossSiteOrigin(String origin, String hostHeader, int serverPort) {
+        if (origin == null || origin.isBlank()) {
+            return false;
+        }
+        String trimmed = origin.trim();
+        if ("null".equalsIgnoreCase(trimmed)) {
+            return true;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String scheme = uri.getScheme();
+            String originHost = uri.getHost();
+            if (scheme == null || originHost == null ||
+                    (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return true;
+            }
+            int originPort = uri.getPort();
+            int effectiveOriginPort = originPort > 0 ? originPort : ("https".equalsIgnoreCase(scheme) ? 443 : 80);
+
+            if (hostHeader != null && !hostHeader.isBlank()) {
+                String normalizedHostHeader = hostHeader.trim().toLowerCase(Locale.ROOT);
+                String originHostPort = originHost.toLowerCase(Locale.ROOT)
+                        + (originPort > 0 ? ":" + originPort : "");
+                if (normalizedHostHeader.equals(originHostPort)) {
+                    return false;
+                }
+                if (normalizedHostHeader.equals(originHost.toLowerCase(Locale.ROOT) + ":" + effectiveOriginPort)) {
+                    return false;
+                }
+            }
+
+            String lowerHost = originHost.toLowerCase(Locale.ROOT);
+            boolean originIsLoopback = "localhost".equals(lowerHost)
+                    || "127.0.0.1".equals(lowerHost)
+                    || "::1".equals(lowerHost)
+                    || "[::1]".equals(lowerHost);
+            if (originIsLoopback && (serverPort <= 0 || effectiveOriginPort == serverPort)) {
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /**
+     * Pure security check for mutating {@code POST /api/computer/*} endpoints.
+     *
+     * @return empty Optional if authorized, or a 403 rejection reason.
+     */
+    static Optional<String> validateComputerMutationAuth(
+            String origin,
+            String hostHeader,
+            int serverPort,
+            boolean isLoopbackRemote,
+            String providedCsrf,
+            String expectedCsrf,
+            String authHeader,
+            String xApiKeyHeader,
+            String expectedApiKey
+    ) {
+        // Reject cross-site browser Origins immediately (HTTP 403)
+        if (isCrossSiteOrigin(origin, hostHeader, serverPort)) {
+            return Optional.of("Forbidden: cross-site Origin '" + origin + "' is not allowed on /api/computer/*");
+        }
+
+        // (a) Valid per-startup CSRF token
+        if (constantTimeEquals(providedCsrf, expectedCsrf)) {
+            return Optional.empty();
+        }
+
+        // (b) Valid Bearer token or x-api-key matching ApiGatewayConfig
+        if (expectedApiKey != null && !expectedApiKey.isBlank()) {
+            if (constantTimeEquals(xApiKeyHeader, expectedApiKey)) {
+                return Optional.empty();
+            }
+            if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+                String bearer = authHeader.substring(7).trim();
+                if (constantTimeEquals(bearer, expectedApiKey)) {
+                    return Optional.empty();
+                }
+            }
+        }
+
+        // (c) Loopback request with NO cross-site Origin header (supports local curl / CLI / tests)
+        if (isLoopbackRemote) {
+            return Optional.empty();
+        }
+
+        return Optional.of("Forbidden: missing valid X-MkPro-CSRF-Token or API key for /api/computer/* mutation");
+    }
+
+    private Optional<String> checkComputerMutationSecurity(HttpExchange exchange) {
+        com.sun.net.httpserver.Headers hdrs = exchange.getRequestHeaders();
+        String origin = hdrs != null ? hdrs.getFirst("Origin") : null;
+        String host = hdrs != null ? hdrs.getFirst("Host") : null;
+        String csrf = hdrs != null ? hdrs.getFirst("X-MkPro-CSRF-Token") : null;
+        String auth = hdrs != null ? hdrs.getFirst("Authorization") : null;
+        String xApiKey = hdrs != null ? hdrs.getFirst("x-api-key") : null;
+
+        int port = webChatServer != null ? webChatServer.getHttpPort() : -1;
+        String expectedCsrf = webChatServer != null ? webChatServer.getCsrfToken() : null;
+
+        String expectedApiKey = null;
+        if (mkproContext != null && mkproContext.getApiGatewayConfig() != null) {
+            expectedApiKey = mkproContext.getApiGatewayConfig().getApiKey();
+        }
+        if ((expectedApiKey == null || expectedApiKey.isBlank())
+                && webChatServer != null && webChatServer.getSharedApiGateway() != null
+                && webChatServer.getSharedApiGateway().getConfig() != null) {
+            expectedApiKey = webChatServer.getSharedApiGateway().getConfig().getApiKey();
+        }
+
+        boolean isLoopback = false;
+        try {
+            java.net.InetSocketAddress remote = exchange.getRemoteAddress();
+            if (remote != null && remote.getAddress() != null) {
+                isLoopback = remote.getAddress().isLoopbackAddress();
+            }
+        } catch (Exception ignored) {}
+
+        return validateComputerMutationAuth(
+                origin, host, port, isLoopback, csrf, expectedCsrf, auth, xApiKey, expectedApiKey
+        );
+    }
+
+    private void sendComputerJsonResponse(HttpExchange exchange, int code, Object data) throws IOException {
+        String json = mapper.writeValueAsString(data);
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(code, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
+
+    private static List<String> parseModifiersJson(JsonNode node) {
+        if (node == null || node.isNull()) return List.of();
+        List<String> out = new ArrayList<>();
+        if (node.isArray()) {
+            for (JsonNode item : node) {
+                if (item != null && !item.asText("").isBlank()) {
+                    out.add(item.asText().trim());
+                }
+            }
+            return out;
+        }
+        String raw = node.asText("").trim();
+        if (!raw.isEmpty()) {
+            for (String tok : raw.split("[,+]")) {
+                if (!tok.trim().isEmpty()) out.add(tok.trim());
+            }
+        }
+        return out;
+    }
+
     private void handleComputerApi(HttpExchange exchange, String path, String method) throws IOException {
         com.mkpro.infra.computer.VmDesktopSandbox sandbox = com.mkpro.infra.computer.VmDesktopSandbox.getInstance();
+        com.mkpro.infra.computer.ComputerUseKillSwitch killSwitch = sandbox.getKillSwitch();
+        com.mkpro.infra.computer.macro.MacroRecorderReplayer macroRecorder =
+                com.mkpro.infra.computer.macro.MacroRecorderReplayer.getInstance();
+
+        // Enforce CSRF / Origin / Bearer-token verification on mutating POST /api/computer/* routes
+        if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) || "DELETE".equalsIgnoreCase(method)) {
+            Optional<String> authErr = checkComputerMutationSecurity(exchange);
+            if (authErr.isPresent()) {
+                sendComputerJsonResponse(exchange, 403, Map.of("status", "error", "error", authErr.get()));
+                return;
+            }
+        } else {
+            // Also block cross-site Origin reads on sensitive computer endpoints
+            String origin = exchange.getRequestHeaders() != null ? exchange.getRequestHeaders().getFirst("Origin") : null;
+            String host = exchange.getRequestHeaders() != null ? exchange.getRequestHeaders().getFirst("Host") : null;
+            int port = webChatServer != null ? webChatServer.getHttpPort() : -1;
+            if (isCrossSiteOrigin(origin, host, port)) {
+                sendComputerJsonResponse(exchange, 403, Map.of("status", "error", "error", "Forbidden: cross-site Origin rejected"));
+                return;
+            }
+        }
+
         try {
             String alias = "default";
             String rawQuery = exchange.getRequestURI().getQuery();
@@ -1646,11 +1842,136 @@ class RestApiHandler {
                 if (frame != null && !frame.isEmpty()) {
                     resp.put("lastFrameBase64", frame);
                 }
-                sendJsonResponse(exchange, 200, resp);
+                sendComputerJsonResponse(exchange, 200, resp);
                 return;
             }
 
-            if ("/api/computer/init".equals(path)) {
+            if ("/api/computer/stop".equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String reason = "Emergency stop triggered via Web UI";
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                if (!body.isBlank()) {
+                    JsonNode req = mapper.readTree(body);
+                    if (req.has("reason") && !req.get("reason").asText().isBlank()) {
+                        reason = req.get("reason").asText().trim();
+                    }
+                }
+                boolean alreadyTripped = killSwitch.isTripped();
+                killSwitch.trip(reason);
+                if (alreadyTripped && com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                    com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                            com.mkpro.events.MkProEvent.computerControlState("TRIPPED", reason)
+                    );
+                }
+                Map<String, Object> resp = new LinkedHashMap<>(sandbox.getStatus(alias));
+                resp.put("status", "ok");
+                resp.put("tripped", killSwitch.isTripped());
+                resp.put("paused", killSwitch.isPaused());
+                sendComputerJsonResponse(exchange, 200, resp);
+                return;
+            }
+
+            if ("/api/computer/resume".equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                boolean wasActive = killSwitch.isTripped() || killSwitch.isPaused();
+                killSwitch.resume();
+                if (!wasActive && com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                    com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                            com.mkpro.events.MkProEvent.computerControlState("READY", "Resumed via Web UI")
+                    );
+                }
+                Map<String, Object> resp = new LinkedHashMap<>(sandbox.getStatus(alias));
+                resp.put("status", "ok");
+                resp.put("tripped", killSwitch.isTripped());
+                resp.put("paused", killSwitch.isPaused());
+                sendComputerJsonResponse(exchange, 200, resp);
+                return;
+            }
+
+            if ("/api/computer/control".equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+                String cmd = req.path("command").asText("").trim().toLowerCase(Locale.ROOT);
+                String reason = req.path("reason").asText("").trim();
+                switch (cmd) {
+                    case "pause" -> {
+                        boolean already = killSwitch.isPaused();
+                        killSwitch.pause();
+                        if (already && com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                            com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                                    com.mkpro.events.MkProEvent.computerControlState("PAUSED", reason.isEmpty() ? "Paused by operator" : reason)
+                            );
+                        }
+                    }
+                    case "takeover" -> {
+                        killSwitch.pause();
+                        if (com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                            com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                                    com.mkpro.events.MkProEvent.computerControlState("TAKEOVER", reason.isEmpty() ? "Human takeover active" : reason)
+                            );
+                        }
+                    }
+                    case "resume" -> {
+                        boolean wasActive = killSwitch.isTripped() || killSwitch.isPaused();
+                        killSwitch.resume();
+                        if (!wasActive && com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                            com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                                    com.mkpro.events.MkProEvent.computerControlState("READY", reason.isEmpty() ? "Resumed by operator" : reason)
+                            );
+                        }
+                    }
+                    case "stop" -> {
+                        String stopReason = reason.isEmpty() ? "Emergency stop via control API" : reason;
+                        boolean already = killSwitch.isTripped();
+                        killSwitch.trip(stopReason);
+                        if (already && com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                            com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                                    com.mkpro.events.MkProEvent.computerControlState("TRIPPED", stopReason)
+                            );
+                        }
+                    }
+                    case "reset" -> {
+                        boolean wasActive = killSwitch.isTripped() || killSwitch.isPaused();
+                        killSwitch.reset();
+                        sandbox.getSafetyPolicy().resetRuntimeCounters();
+                        if (!wasActive && com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                            com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                                    com.mkpro.events.MkProEvent.computerControlState("READY", "Kill-switch and counters reset")
+                            );
+                        }
+                    }
+                    default -> {
+                        sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", "Unknown control command: " + cmd));
+                        return;
+                    }
+                }
+                Map<String, Object> resp = new LinkedHashMap<>(sandbox.getStatus(alias));
+                resp.put("status", "ok");
+                resp.put("command", cmd);
+                sendComputerJsonResponse(exchange, 200, resp);
+                return;
+            }
+
+            if ("/api/computer/windows".equals(path)) {
+                Map<String, Object> winRes = new LinkedHashMap<>(sandbox.windowAction(alias, "list", ""));
+                sendComputerJsonResponse(exchange, 200, winRes);
+                return;
+            }
+
+            if ("/api/computer/inspect".equals(path)) {
                 if (!"POST".equalsIgnoreCase(method)) {
                     exchange.sendResponseHeaders(405, -1);
                     exchange.close();
@@ -1663,9 +1984,143 @@ class RestApiHandler {
                         alias = req.get("alias").asText().trim();
                     }
                 }
-                Map<String, Object> initRes = new LinkedHashMap<>(sandbox.initVmDesktop(alias));
+                Map<String, Object> inspectRes = new LinkedHashMap<>(sandbox.inspectUi(alias));
+                Map<String, Object> st = sandbox.getStatus(alias);
+                for (Map.Entry<String, Object> e : st.entrySet()) {
+                    inspectRes.putIfAbsent(e.getKey(), e.getValue());
+                }
+                String frame = sandbox.getLastFrameBase64();
+                if (frame != null && !frame.isEmpty()) {
+                    inspectRes.put("lastFrameBase64", frame);
+                }
+                sendComputerJsonResponse(exchange, 200, inspectRes);
+                return;
+            }
+
+            if ("/api/computer/macros".equals(path)) {
+                if ("GET".equalsIgnoreCase(method)) {
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("status", "ok");
+                    resp.put("recording", macroRecorder.isRecording());
+                    resp.put("activeMacro", macroRecorder.getActiveMacroName());
+                    resp.put("recordedSteps", macroRecorder.getRecordedStepCount());
+                    resp.put("macros", macroRecorder.listMacros());
+                    sendComputerJsonResponse(exchange, 200, resp);
+                    return;
+                }
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+                if (req.has("alias") && !req.get("alias").asText().isBlank()) {
+                    alias = req.get("alias").asText().trim();
+                }
+                String act = req.path("action").asText("list").trim().toLowerCase(Locale.ROOT);
+                String name = req.path("name").asText("").trim();
+                String desc = req.path("description").asText("").trim();
+
+                Map<String, Object> macroRes;
+                switch (act) {
+                    case "record_start" -> macroRes = new LinkedHashMap<>(macroRecorder.startRecording(name, desc));
+                    case "record_stop" -> macroRes = new LinkedHashMap<>(macroRecorder.stopRecording());
+                    case "replay" -> {
+                        Map<String, String> vars = new LinkedHashMap<>();
+                        if (req.has("variables") && req.get("variables").isObject()) {
+                            Iterator<Map.Entry<String, JsonNode>> it = req.get("variables").fields();
+                            while (it.hasNext()) {
+                                Map.Entry<String, JsonNode> e = it.next();
+                                vars.put(e.getKey(), e.getValue().asText(""));
+                            }
+                        } else if (req.has("variables_json") && req.get("variables_json").isTextual()) {
+                            vars.putAll(com.mkpro.infra.computer.macro.MacroRecorderReplayer.parseVariablesJson(
+                                    req.get("variables_json").asText("")));
+                        }
+                        macroRes = new LinkedHashMap<>(macroRecorder.replay(name, alias, sandbox, vars));
+                        String frame = sandbox.getLastFrameBase64();
+                        if (frame != null && !frame.isEmpty()) {
+                            macroRes.put("lastFrameBase64", frame);
+                        }
+                    }
+                    case "list" -> {
+                        macroRes = new LinkedHashMap<>();
+                        macroRes.put("status", "ok");
+                        macroRes.put("recording", macroRecorder.isRecording());
+                        macroRes.put("activeMacro", macroRecorder.getActiveMacroName());
+                        macroRes.put("macros", macroRecorder.listMacros());
+                    }
+                    default -> {
+                        sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", "Unknown macro action: " + act));
+                        return;
+                    }
+                }
+                sendComputerJsonResponse(exchange, 200, macroRes);
+                return;
+            }
+
+            if ("/api/computer/approve".equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+                String id = req.path("id").asText("").trim();
+                boolean approved = com.mkpro.events.ComputerApprovalService.INSTANCE != null
+                        && com.mkpro.events.ComputerApprovalService.INSTANCE.approve(id);
+                sendComputerJsonResponse(exchange, 200, Map.of("status", "ok", "id", id, "approved", approved));
+                return;
+            }
+
+            if ("/api/computer/reject".equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+                String id = req.path("id").asText("").trim();
+                String reason = req.path("reason").asText("rejected_via_web_ui");
+                boolean rejected = com.mkpro.events.ComputerApprovalService.INSTANCE != null
+                        && com.mkpro.events.ComputerApprovalService.INSTANCE.reject(id, reason);
+                sendComputerJsonResponse(exchange, 200, Map.of("status", "ok", "id", id, "rejected", rejected));
+                return;
+            }
+
+            if ("/api/computer/init".equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                String backend = "ssh";
+                String image = null;
+                String container = null;
+                if (!body.isBlank()) {
+                    JsonNode req = mapper.readTree(body);
+                    if (req.has("alias") && !req.get("alias").asText().isBlank()) {
+                        alias = req.get("alias").asText().trim();
+                    }
+                    if (req.has("backend") && !req.get("backend").asText().isBlank()) {
+                        backend = req.get("backend").asText().trim().toLowerCase(Locale.ROOT);
+                    }
+                    if (req.has("image") && !req.get("image").asText().isBlank()) {
+                        image = req.get("image").asText().trim();
+                    }
+                    if (req.has("container") && !req.get("container").asText().isBlank()) {
+                        container = req.get("container").asText().trim();
+                    }
+                }
+                Map<String, Object> initRes = "docker".equals(backend)
+                        ? new LinkedHashMap<>(sandbox.initDockerDesktop(image, container))
+                        : new LinkedHashMap<>(sandbox.initVmDesktop(alias));
                 if ("ok".equals(initRes.get("status"))) {
-                    Map<String, Object> snap = sandbox.captureScreenshot(alias, null, null, "Init VM (:99)", true);
+                    Map<String, Object> snap = sandbox.captureScreenshot(alias, null, null, "Init Desktop", true);
                     initRes.putAll(snap);
                     initRes.put("status", "ok");
                 }
@@ -1673,11 +2128,12 @@ class RestApiHandler {
                 if (frame != null && !frame.isEmpty()) {
                     initRes.put("lastFrameBase64", frame);
                 }
-                sendJsonResponse(exchange, 200, initRes);
+                sendComputerJsonResponse(exchange, 200, initRes);
                 return;
             }
 
             if ("/api/computer/screenshot".equals(path)) {
+                String crop = null;
                 if ("POST".equalsIgnoreCase(method)) {
                     String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                     if (!body.isBlank()) {
@@ -1685,9 +2141,12 @@ class RestApiHandler {
                         if (req.has("alias") && !req.get("alias").asText().isBlank()) {
                             alias = req.get("alias").asText().trim();
                         }
+                        if (req.has("crop") && !req.get("crop").asText().isBlank()) {
+                            crop = req.get("crop").asText().trim();
+                        }
                     }
                 }
-                Map<String, Object> snap = new LinkedHashMap<>(sandbox.captureScreenshot(alias, null, null, "Manual Refresh", true));
+                Map<String, Object> snap = new LinkedHashMap<>(sandbox.captureScreenshot(alias, null, null, "Manual Refresh", true, crop));
                 Map<String, Object> st = sandbox.getStatus(alias);
                 for (Map.Entry<String, Object> e : st.entrySet()) {
                     snap.putIfAbsent(e.getKey(), e.getValue());
@@ -1696,7 +2155,7 @@ class RestApiHandler {
                 if (frame != null && !frame.isEmpty()) {
                     snap.put("lastFrameBase64", frame);
                 }
-                sendJsonResponse(exchange, 200, snap);
+                sendComputerJsonResponse(exchange, 200, snap);
                 return;
             }
 
@@ -1712,65 +2171,120 @@ class RestApiHandler {
                     alias = req.get("alias").asText().trim();
                 }
                 String action = req.has("action") ? req.get("action").asText("click").trim().toLowerCase(Locale.ROOT) : "click";
-                int x = req.has("x") ? req.get("x").asInt(500) : 500;
-                int y = req.has("y") ? req.get("y").asInt(500) : 500;
+                Integer xObj = req.has("x") && !req.get("x").isNull() ? req.get("x").asInt(500) : null;
+                Integer yObj = req.has("y") && !req.get("y").isNull() ? req.get("y").asInt(500) : null;
+                int x = xObj != null ? xObj : 500;
+                int y = yObj != null ? yObj : 500;
                 int fromX = req.has("from_x") ? req.get("from_x").asInt(x) : (req.has("fromX") ? req.get("fromX").asInt(x) : x);
                 int fromY = req.has("from_y") ? req.get("from_y").asInt(y) : (req.has("fromY") ? req.get("fromY").asInt(y) : y);
+                Integer elementId = req.has("element_id") && !req.get("element_id").isNull() ? req.get("element_id").asInt() : null;
+                String button = req.has("button") && !req.get("button").asText().isBlank() ? req.get("button").asText("left") : "left";
+                List<String> modifiers = parseModifiersJson(req.get("modifiers"));
+                int steps = req.has("steps") ? req.get("steps").asInt(10) : 10;
                 String text = req.has("text") ? req.get("text").asText("") : "";
                 String key = req.has("key") ? req.get("key").asText("Return") : "Return";
                 String command = req.has("command") ? req.get("command").asText("") : "";
                 String url = req.has("url") ? req.get("url").asText("") : text;
                 String direction = req.has("direction") ? req.get("direction").asText("down") : "down";
                 int clicks = req.has("clicks") ? req.get("clicks").asInt(4) : 4;
+                boolean hasDxDy = req.has("dx") || req.has("dy");
+                int dx = req.has("dx") ? req.get("dx").asInt(0) : 0;
+                int dy = req.has("dy") ? req.get("dy").asInt(0) : 0;
                 boolean pressEnter = !req.has("pressEnter") || req.get("pressEnter").asBoolean(true);
+                if (req.has("press_enter")) {
+                    pressEnter = req.get("press_enter").asBoolean(pressEnter);
+                }
+                boolean secret = req.has("secret") && req.get("secret").asBoolean(false);
+                String query = req.has("query") ? req.get("query").asText("") : text;
 
                 Map<String, Object> actionRes;
                 switch (action) {
                     case "mode": {
                         String newMode = req.has("mode") ? req.get("mode").asText("vm") : "vm";
                         sandbox.setMode(newMode);
+                        if (com.mkpro.events.MkProEventBus.INSTANCE != null) {
+                            com.mkpro.events.MkProEventBus.INSTANCE.emit(
+                                    com.mkpro.events.MkProEvent.computerControlState("MODE_CHANGED", "Mode switched to " + sandbox.getComputerUseMode().name())
+                            );
+                        }
                         actionRes = new LinkedHashMap<>(sandbox.getStatus(alias));
                         actionRes.put("status", "ok");
                         break;
                     }
                     case "click":
-                        actionRes = new LinkedHashMap<>(sandbox.click(alias, x, y, 1, false));
+                        actionRes = new LinkedHashMap<>(sandbox.click(alias, xObj, yObj, elementId, button, req.path("click_count").asInt(1), modifiers));
                         break;
                     case "double_click":
-                        actionRes = new LinkedHashMap<>(sandbox.click(alias, x, y, 1, true));
+                        actionRes = new LinkedHashMap<>(sandbox.click(alias, xObj, yObj, elementId, button, 2, modifiers));
+                        break;
+                    case "triple_click":
+                        actionRes = new LinkedHashMap<>(sandbox.click(alias, xObj, yObj, elementId, button, 3, modifiers));
                         break;
                     case "right_click":
-                        actionRes = new LinkedHashMap<>(sandbox.click(alias, x, y, 3, false));
+                        actionRes = new LinkedHashMap<>(sandbox.click(alias, xObj, yObj, elementId, "right", 1, modifiers));
+                        break;
+                    case "middle_click":
+                        actionRes = new LinkedHashMap<>(sandbox.click(alias, xObj, yObj, elementId, "middle", 1, modifiers));
                         break;
                     case "move":
-                        actionRes = new LinkedHashMap<>(sandbox.moveOrDrag(alias, fromX, fromY, x, y, false));
+                        actionRes = new LinkedHashMap<>(sandbox.moveOrDrag(alias, "move", fromX, fromY, x, y, button, steps));
                         break;
                     case "drag":
-                        actionRes = new LinkedHashMap<>(sandbox.moveOrDrag(alias, fromX, fromY, x, y, true));
+                        actionRes = new LinkedHashMap<>(sandbox.moveOrDrag(alias, "drag", fromX, fromY, x, y, button, steps));
+                        break;
+                    case "mouse_down":
+                        actionRes = new LinkedHashMap<>(sandbox.moveOrDrag(alias, "mouse_down", fromX, fromY, x, y, button, 1));
+                        break;
+                    case "mouse_up":
+                        actionRes = new LinkedHashMap<>(sandbox.moveOrDrag(alias, "mouse_up", fromX, fromY, x, y, button, 1));
                         break;
                     case "type":
-                        actionRes = new LinkedHashMap<>(sandbox.type(alias, text, pressEnter));
+                        actionRes = new LinkedHashMap<>(sandbox.type(alias, text, pressEnter, secret));
                         break;
                     case "key":
                         actionRes = new LinkedHashMap<>(sandbox.key(alias, key));
                         break;
                     case "scroll":
-                        actionRes = new LinkedHashMap<>(sandbox.scroll(alias, x, y, direction, clicks));
+                        actionRes = hasDxDy
+                                ? new LinkedHashMap<>(sandbox.scroll(alias, x, y, dx, dy))
+                                : new LinkedHashMap<>(sandbox.scroll(alias, x, y, direction, clicks));
                         break;
                     case "launch":
                         actionRes = new LinkedHashMap<>(sandbox.launchApp(alias, command));
                         break;
+                    case "wait": {
+                        String waitMode = req.has("wait_mode") ? req.get("wait_mode").asText("change")
+                                : (req.has("mode") ? req.get("mode").asText("change") : "change");
+                        long timeoutMs = req.has("timeout_ms") ? req.get("timeout_ms").asLong(5000L) : 5000L;
+                        double threshold = req.has("threshold_percent") ? req.get("threshold_percent").asDouble(0.5) : 0.5;
+                        actionRes = new LinkedHashMap<>(sandbox.waitForScreen(alias, waitMode, timeoutMs, threshold));
+                        break;
+                    }
+                    case "window_focus":
+                        actionRes = new LinkedHashMap<>(sandbox.windowAction(alias, "focus", query));
+                        break;
+                    case "window_minimize":
+                        actionRes = new LinkedHashMap<>(sandbox.windowAction(alias, "minimize", query));
+                        break;
+                    case "window_maximize":
+                        actionRes = new LinkedHashMap<>(sandbox.windowAction(alias, "maximize", query));
+                        break;
+                    case "window_restore":
+                        actionRes = new LinkedHashMap<>(sandbox.windowAction(alias, "restore", query));
+                        break;
                     case "open_url": {
                         String targetUrl = url != null ? url.trim() : "";
-                        if (!targetUrl.isEmpty() && !targetUrl.startsWith("http://") && !targetUrl.startsWith("https://") && !targetUrl.startsWith("file://")) {
+                        if (!targetUrl.isEmpty() && !targetUrl.contains("://") && !"about:blank".equalsIgnoreCase(targetUrl)) {
                             targetUrl = "https://" + targetUrl;
+                        }
+                        Optional<String> urlErr = com.mkpro.infra.computer.ComputerSafetyPolicy.validateUrl(targetUrl);
+                        if (urlErr.isPresent()) {
+                            actionRes = new LinkedHashMap<>(Map.of("status", "error", "error", urlErr.get()));
+                            break;
                         }
                         if ("vm".equalsIgnoreCase(sandbox.getMode()) && com.mkpro.infra.ssh.SshSessionManager.getInstance().hasActiveSession(alias)) {
                             String safeUrl = targetUrl.replace("'", "");
-                            String browserCmd = String.format(
-                                    "(chromium-browser --no-sandbox --window-size=1280,800 '%s' || google-chrome --no-sandbox --window-size=1280,800 '%s' || firefox '%s')",
-                                    safeUrl, safeUrl, safeUrl
-                            );
+                            String browserCmd = "chromium-browser --no-sandbox --window-size=1280,800 " + safeUrl;
                             actionRes = new LinkedHashMap<>(sandbox.launchApp(alias, browserCmd));
                         } else {
                             Map<String, Object> openArgs = new LinkedHashMap<>();
@@ -1781,7 +2295,7 @@ class RestApiHandler {
                         break;
                     }
                     default:
-                        sendJsonError(exchange, 400, "Unknown computer action: " + action);
+                        sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", "Unknown computer action: " + action));
                         return;
                 }
 
@@ -1793,14 +2307,14 @@ class RestApiHandler {
                 if (frame != null && !frame.isEmpty()) {
                     actionRes.put("lastFrameBase64", frame);
                 }
-                sendJsonResponse(exchange, 200, actionRes);
+                sendComputerJsonResponse(exchange, 200, actionRes);
                 return;
             }
 
-            sendJsonError(exchange, 404, "Unknown computer endpoint: " + path);
+            sendComputerJsonResponse(exchange, 404, Map.of("status", "error", "error", "Unknown computer endpoint: " + path));
         } catch (Exception e) {
             logger.debug("[RestApiHandler] <<< Computer API Exception: " + e.getMessage());
-            sendJsonError(exchange, 500, e.getMessage() != null ? e.getMessage() : e.toString());
+            sendComputerJsonResponse(exchange, 500, Map.of("status", "error", "error", e.getMessage() != null ? e.getMessage() : e.toString()));
         }
     }
 

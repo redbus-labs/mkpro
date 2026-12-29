@@ -399,6 +399,33 @@ public final class OpenAiResponsesAdapter {
                                 null
                         ));
                     }
+                    case "computer_call" -> {
+                        String callId = item.path("call_id").asText(item.path("id").asText(""));
+                        JsonNode actionNode = item.get("action");
+                        String args = (actionNode != null && !actionNode.isNull()) ? actionNode.toString() : "{}";
+                        parsedMessages.add(new CanonicalDtos.CanonicalMessage(
+                                "assistant",
+                                "",
+                                Collections.emptyList(),
+                                List.of(new CanonicalDtos.ToolCallItem(callId, ComputerUseProtocolBridge.OPENAI_COMPUTER_USE_PREVIEW, args)),
+                                null,
+                                null
+                        ));
+                    }
+                    case "computer_call_output" -> {
+                        String callId = item.path("call_id").asText("");
+                        StringBuilder outText = new StringBuilder();
+                        List<CanonicalDtos.MediaBlob> outMedia = new ArrayList<>();
+                        extractComputerCallOutput(item.get("output"), outText, outMedia);
+                        parsedMessages.add(new CanonicalDtos.CanonicalMessage(
+                                "tool",
+                                outText.toString(),
+                                outMedia,
+                                Collections.emptyList(),
+                                callId.isEmpty() ? null : callId,
+                                ComputerUseProtocolBridge.OPENAI_COMPUTER_USE_PREVIEW
+                        ));
+                    }
                     case "reasoning" -> {
                         // Client-echoed reasoning items are skipped
                     }
@@ -454,12 +481,20 @@ public final class OpenAiResponsesAdapter {
             }
         }
 
-        // Parse tools: native Responses format {type:"function", name, description, parameters}
+        // Parse tools: native Responses format {type:"function", name, description, parameters},
+        // OpenAI Computer Use {type:"computer_use_preview", ...},
         // AND nested Chat Completions fallback {type:"function", function:{name, description, parameters}}
         List<CanonicalDtos.ClientToolDefinition> tools = new ArrayList<>();
         if (root.has("tools") && root.get("tools").isArray()) {
             for (JsonNode toolNode : root.get("tools")) {
                 if (!toolNode.isObject()) continue;
+                if (ComputerUseProtocolBridge.isComputerTool(toolNode)) {
+                    CanonicalDtos.ClientToolDefinition computerDef = ComputerUseProtocolBridge.toClientToolDefinition(toolNode);
+                    if (computerDef != null) {
+                        tools.add(computerDef);
+                    }
+                    continue;
+                }
                 JsonNode fn = (toolNode.has("function") && toolNode.get("function").isObject())
                         ? toolNode.get("function")
                         : toolNode;
@@ -514,6 +549,46 @@ public final class OpenAiResponsesAdapter {
                 .explicitModeHeader(explicitModeHeader)
                 .fastPathHint(fastPathHint)
                 .build();
+    }
+
+    private static void extractComputerCallOutput(JsonNode outputNode,
+                                                  StringBuilder textBuf,
+                                                  List<CanonicalDtos.MediaBlob> mediaBlobs) {
+        if (outputNode == null || outputNode.isNull()) {
+            return;
+        }
+        if (outputNode.isTextual()) {
+            textBuf.append(outputNode.asText());
+            return;
+        }
+        if (outputNode.isObject()) {
+            String imageUrl = "";
+            if (outputNode.has("image_url")) {
+                JsonNode iu = outputNode.get("image_url");
+                imageUrl = iu.isTextual() ? iu.asText("") : iu.path("url").asText("");
+            } else if (outputNode.has("url")) {
+                imageUrl = outputNode.path("url").asText("");
+            }
+            if (!imageUrl.isBlank()) {
+                CanonicalDtos.MediaBlob blob = OpenAiChatAdapter.decodeDataUri(imageUrl, "image/png");
+                if (blob != null) {
+                    mediaBlobs.add(blob);
+                } else {
+                    if (!textBuf.isEmpty()) textBuf.append("\n");
+                    textBuf.append("[Computer Screenshot URL: ").append(imageUrl).append("]");
+                }
+            }
+            if (outputNode.has("text") && outputNode.get("text").isTextual()) {
+                if (!textBuf.isEmpty()) textBuf.append("\n");
+                textBuf.append(outputNode.get("text").asText());
+            }
+            return;
+        }
+        if (outputNode.isArray()) {
+            for (JsonNode part : outputNode) {
+                extractComputerCallOutput(part, textBuf, mediaBlobs);
+            }
+        }
     }
 
     private static String extractFunctionCallOutput(JsonNode outputNode) {
@@ -683,13 +758,22 @@ public final class OpenAiResponsesAdapter {
 
         if (hasToolCalls) {
             for (CanonicalDtos.ToolCallYield tc : toolCalls) {
-                output.add(buildFunctionCallItem(
-                        "fc_" + shortUuid(),
-                        "completed",
-                        tc.id(),
-                        tc.name(),
-                        tc.argumentsJson() != null ? tc.argumentsJson() : "{}"
-                ));
+                if (ComputerUseProtocolBridge.isOpenAiComputerToolName(tc.name())) {
+                    output.add(buildComputerCallItem(
+                            "cu_" + shortUuid(),
+                            "completed",
+                            tc.id(),
+                            tc.argumentsJson()
+                    ));
+                } else {
+                    output.add(buildFunctionCallItem(
+                            "fc_" + shortUuid(),
+                            "completed",
+                            tc.id(),
+                            tc.name(),
+                            tc.argumentsJson() != null ? tc.argumentsJson() : "{}"
+                    ));
+                }
             }
         }
 
@@ -745,6 +829,20 @@ public final class OpenAiResponsesAdapter {
         item.put("call_id", callId);
         item.put("name", name);
         item.put("arguments", arguments != null ? arguments : "{}");
+        return item;
+    }
+
+    private static ObjectNode buildComputerCallItem(String itemId,
+                                                    String status,
+                                                    String callId,
+                                                    String argumentsJson) {
+        ObjectNode item = MAPPER.createObjectNode();
+        item.put("id", itemId);
+        item.put("type", "computer_call");
+        item.put("call_id", callId);
+        item.set("action", ComputerUseProtocolBridge.buildOpenAiComputerCallAction(argumentsJson));
+        item.putArray("pending_safety_checks");
+        item.put("status", status);
         return item;
     }
 
@@ -903,8 +1001,31 @@ public final class OpenAiResponsesAdapter {
             toolCalls.add(tc);
 
             int outputIdx = nextOutputIndex++;
-            String fcItemId = "fc_" + shortUuid();
             String args = tc.argumentsJson() != null ? tc.argumentsJson() : "{}";
+
+            if (ComputerUseProtocolBridge.isOpenAiComputerToolName(tc.name())) {
+                String cuItemId = "cu_" + shortUuid();
+
+                ObjectNode added = MAPPER.createObjectNode();
+                added.put("type", "response.output_item.added");
+                added.put("sequence_number", seq.getAndIncrement());
+                added.put("output_index", outputIdx);
+                added.set("item", buildComputerCallItem(cuItemId, "in_progress", tc.id(), args));
+                sse.writeNamedEvent("response.output_item.added", added.toString());
+
+                ObjectNode completedCu = buildComputerCallItem(cuItemId, "completed", tc.id(), args);
+                completedOutputItems.add(completedCu);
+
+                ObjectNode itemDone = MAPPER.createObjectNode();
+                itemDone.put("type", "response.output_item.done");
+                itemDone.put("sequence_number", seq.getAndIncrement());
+                itemDone.put("output_index", outputIdx);
+                itemDone.set("item", completedCu);
+                sse.writeNamedEvent("response.output_item.done", itemDone.toString());
+                return;
+            }
+
+            String fcItemId = "fc_" + shortUuid();
 
             ObjectNode added = MAPPER.createObjectNode();
             added.put("type", "response.output_item.added");

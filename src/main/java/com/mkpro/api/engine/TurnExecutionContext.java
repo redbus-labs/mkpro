@@ -4,6 +4,9 @@ import com.google.genai.types.Part;
 import com.mkpro.api.model.CanonicalDtos;
 import com.mkpro.api.security.ApprovalPolicy;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -20,6 +23,8 @@ import java.util.function.Supplier;
  */
 public final class TurnExecutionContext {
 
+    public static final int MAX_IN_LOOP_MEDIA_PARTS = 2;
+
     private static final ThreadLocal<TurnExecutionContext> CURRENT = new ThreadLocal<>();
 
     private final String requestId;
@@ -29,6 +34,8 @@ public final class TurnExecutionContext {
     private final AtomicLong completionTokens = new AtomicLong(0);
     private final AtomicLong totalTokens = new AtomicLong(0);
     private final List<Part> mediaParts = new CopyOnWriteArrayList<>();
+    private final Deque<Part> inLoopMediaParts = new ArrayDeque<>();
+    private final Object inLoopMediaLock = new Object();
     private final List<String> toolsUsed = new CopyOnWriteArrayList<>();
     private final List<String> modifiedFiles = new CopyOnWriteArrayList<>();
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -176,6 +183,41 @@ public final class TurnExecutionContext {
     public void addMediaPart(Part part) {
         if (part != null) {
             mediaParts.add(part);
+        }
+    }
+
+    /**
+     * Enqueues a post-action screenshot/media Part into this turn's bounded sliding-window
+     * in-loop vision queue (retaining at most {@value #MAX_IN_LOOP_MEDIA_PARTS} recent frames).
+     */
+    public void enqueueInLoopMediaPart(Part part) {
+        if (part == null) return;
+        synchronized (inLoopMediaLock) {
+            while (inLoopMediaParts.size() >= MAX_IN_LOOP_MEDIA_PARTS) {
+                inLoopMediaParts.pollFirst();
+            }
+            inLoopMediaParts.addLast(part);
+        }
+    }
+
+    /**
+     * Returns an immutable snapshot of the recent in-loop screenshot Parts (at most 2).
+     */
+    public List<Part> snapshotInLoopMediaParts() {
+        synchronized (inLoopMediaLock) {
+            if (inLoopMediaParts.isEmpty()) {
+                return List.of();
+            }
+            return List.copyOf(inLoopMediaParts);
+        }
+    }
+
+    /**
+     * Clears the in-loop screenshot queue.
+     */
+    public void clearInLoopMediaParts() {
+        synchronized (inLoopMediaLock) {
+            inLoopMediaParts.clear();
         }
     }
 

@@ -3,6 +3,7 @@ package com.mkpro.infra.computer;
 import java.awt.*;
 import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferedImage;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -285,5 +286,118 @@ public final class ScreenGridAnnotator {
             g.dispose();
         }
         return out;
+    }
+
+    /**
+     * Draws Desktop Accessibility Set-of-Mark [1..N] bounding boxes and numbered badges
+     * onto a copy of {@code img}, reusing the high-contrast {@link #annotateWithSomBadges} renderer.
+     */
+    public static BufferedImage annotateWithDesktopSom(BufferedImage img, List<UiElementNode> elements) {
+        if (img == null) {
+            throw new IllegalArgumentException("Source image cannot be null");
+        }
+        if (elements == null || elements.isEmpty()) {
+            return annotateWithSomBadges(img, List.of());
+        }
+        List<SomElement> converted = new ArrayList<>(elements.size());
+        for (UiElementNode node : elements) {
+            if (node == null || node.width() <= 0 || node.height() <= 0) continue;
+            converted.add(new SomElement(
+                    node.id(),
+                    node.controlType() != null ? node.controlType() : "Control",
+                    node.controlType() != null ? node.controlType() : "Control",
+                    node.name() != null ? node.name() : "",
+                    node.x(),
+                    node.y(),
+                    node.width(),
+                    node.height()
+            ));
+        }
+        return annotateWithSomBadges(img, converted);
+    }
+
+    /**
+     * Computes the percentage of visually changed pixels and the bounding box of the changed region
+     * between two desktop frames.
+     */
+    public static ScreenDiffResult computeDiffPercent(BufferedImage prev, BufferedImage curr) {
+        if (prev == null || curr == null) {
+            return ScreenDiffResult.empty();
+        }
+        int pw = prev.getWidth();
+        int ph = prev.getHeight();
+        int cw = curr.getWidth();
+        int ch = curr.getHeight();
+        if (cw <= 0 || ch <= 0) {
+            return ScreenDiffResult.empty();
+        }
+        if (pw != cw || ph != ch) {
+            int total = cw * ch;
+            return new ScreenDiffResult(100.0, total, total, 0, 0, cw - 1, ch - 1);
+        }
+
+        // Stride sampling for very large displays keeps diff computation under a few milliseconds
+        int stride = (cw * ch > 1_500_000) ? 2 : 1;
+        int totalSampled = 0;
+        int changed = 0;
+        int minX = cw;
+        int minY = ch;
+        int maxX = -1;
+        int maxY = -1;
+        final int channelDeltaThreshold = 16;
+
+        for (int y = 0; y < ch; y += stride) {
+            for (int x = 0; x < cw; x += stride) {
+                totalSampled++;
+                int rgb1 = prev.getRGB(x, y);
+                int rgb2 = curr.getRGB(x, y);
+                if (rgb1 != rgb2) {
+                    int dr = Math.abs(((rgb1 >> 16) & 0xFF) - ((rgb2 >> 16) & 0xFF));
+                    int dg = Math.abs(((rgb1 >> 8) & 0xFF) - ((rgb2 >> 8) & 0xFF));
+                    int db = Math.abs((rgb1 & 0xFF) - (rgb2 & 0xFF));
+                    if (dr > channelDeltaThreshold || dg > channelDeltaThreshold || db > channelDeltaThreshold) {
+                        changed++;
+                        if (x < minX) minX = x;
+                        if (y < minY) minY = y;
+                        if (x > maxX) maxX = x;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+        }
+
+        if (changed == 0 || totalSampled == 0) {
+            return new ScreenDiffResult(0.0, 0, totalSampled, -1, -1, -1, -1);
+        }
+        double pct = (changed * 100.0) / totalSampled;
+        return new ScreenDiffResult(pct, changed, totalSampled, minX, minY, maxX, maxY);
+    }
+
+    /**
+     * Crops {@code src} using normalized [0..1000] bounds {@code (x1, y1, x2, y2)}.
+     */
+    public static BufferedImage cropNormalized(BufferedImage src, int normX1, int normY1, int normX2, int normY2) {
+        if (src == null) return null;
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int x1 = normToPixelX(Math.min(normX1, normX2), w);
+        int y1 = normToPixelY(Math.min(normY1, normY2), h);
+        int x2 = normToPixelX(Math.max(normX1, normX2), w);
+        int y2 = normToPixelY(Math.max(normY1, normY2), h);
+        int cw = Math.max(1, Math.min(w - x1, x2 - x1));
+        int ch = Math.max(1, Math.min(h - y1, y2 - y1));
+        if (x1 >= w) x1 = w - 1;
+        if (y1 >= h) y1 = h - 1;
+        cw = Math.max(1, Math.min(cw, w - x1));
+        ch = Math.max(1, Math.min(ch, h - y1));
+        BufferedImage sub = src.getSubimage(x1, y1, cw, ch);
+        BufferedImage copy = new BufferedImage(cw, ch, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = copy.createGraphics();
+        try {
+            g.drawImage(sub, 0, 0, null);
+        } finally {
+            g.dispose();
+        }
+        return copy;
     }
 }

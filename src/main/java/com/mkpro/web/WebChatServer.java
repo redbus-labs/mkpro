@@ -42,6 +42,7 @@ public class WebChatServer {
 
     private final int httpPort;
     private final int wsPort;
+    private final String csrfToken = java.util.UUID.randomUUID().toString();
     private HttpServer httpServer;
     private ChatWebSocketServer wsServer;
     private volatile WebInputHandler inputHandler;
@@ -115,6 +116,13 @@ public class WebChatServer {
      */
     public int getHttpPort() {
         return httpPort;
+    }
+
+    /**
+     * Get the per-startup CSRF token injected into served HTML pages for mutating REST endpoints.
+     */
+    public String getCsrfToken() {
+        return csrfToken;
     }
 
     /**
@@ -510,10 +518,14 @@ public class WebChatServer {
                 content = is.readAllBytes();
             }
         }
-        // Replace WS_PORT placeholder with actual port
+        // Replace WS_PORT placeholder and inject per-startup CSRF token meta tag into served HTML
         if (contentType.contains("html")) {
             String html = new String(content, StandardCharsets.UTF_8);
             html = html.replace("{{WS_PORT}}", String.valueOf(wsPort));
+            if (html.contains("</head>") && !html.contains("name=\"mkpro-csrf-token\"")) {
+                String csrfMeta = "    <meta name=\"mkpro-csrf-token\" content=\"" + csrfToken + "\">\n</head>";
+                html = html.replaceFirst("</head>", java.util.regex.Matcher.quoteReplacement(csrfMeta));
+            }
             content = html.getBytes(StandardCharsets.UTF_8);
         }
         exchange.getResponseHeaders().set("Content-Type", contentType + "; charset=UTF-8");

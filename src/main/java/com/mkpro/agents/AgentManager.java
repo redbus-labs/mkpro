@@ -77,6 +77,110 @@ public class AgentManager {
     /** Media parts (inline images/audio) attached to the current turn, forwarded to delegated sub-agents */
     public static volatile java.util.List<com.google.genai.types.Part> currentTurnMediaParts = new java.util.concurrent.CopyOnWriteArrayList<>();
 
+    public static final int MAX_IN_LOOP_MEDIA_PARTS = 2;
+    private static final java.util.Deque<com.google.genai.types.Part> interactiveInLoopMediaParts = new java.util.ArrayDeque<>();
+    private static final Object interactiveInLoopMediaLock = new Object();
+
+    /**
+     * Enqueues a post-action screenshot/media Part into the active in-loop vision queue
+     * (per-turn {@link com.mkpro.api.engine.TurnExecutionContext} if in an API turn, or
+     * interactive sliding-window queue keeping at most {@value #MAX_IN_LOOP_MEDIA_PARTS} recent frames).
+     */
+    public static void enqueueInLoopMediaPart(Part part) {
+        if (part == null) return;
+        com.mkpro.api.engine.TurnExecutionContext turnCtx = com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx != null) {
+            turnCtx.enqueueInLoopMediaPart(part);
+            return;
+        }
+        synchronized (interactiveInLoopMediaLock) {
+            while (interactiveInLoopMediaParts.size() >= MAX_IN_LOOP_MEDIA_PARTS) {
+                interactiveInLoopMediaParts.pollFirst();
+            }
+            interactiveInLoopMediaParts.addLast(part);
+        }
+    }
+
+    /**
+     * Returns a snapshot of up to {@value #MAX_IN_LOOP_MEDIA_PARTS} recent in-loop screenshot Parts
+     * for the active turn.
+     */
+    public static List<Part> snapshotInLoopMediaParts() {
+        com.mkpro.api.engine.TurnExecutionContext turnCtx = com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx != null) {
+            return turnCtx.snapshotInLoopMediaParts();
+        }
+        synchronized (interactiveInLoopMediaLock) {
+            if (interactiveInLoopMediaParts.isEmpty()) {
+                return List.of();
+            }
+            return List.copyOf(interactiveInLoopMediaParts);
+        }
+    }
+
+    /**
+     * Clears the active in-loop screenshot queue.
+     */
+    public static void clearInLoopMediaParts() {
+        com.mkpro.api.engine.TurnExecutionContext turnCtx = com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx != null) {
+            turnCtx.clearInLoopMediaParts();
+            return;
+        }
+        synchronized (interactiveInLoopMediaLock) {
+            interactiveInLoopMediaParts.clear();
+        }
+    }
+
+    /**
+     * ADK {@link com.google.adk.agents.Callbacks.BeforeModelCallbackSync} that injects up to 2 recent
+     * post-action screenshot Parts directly into the outgoing {@link com.google.adk.models.LlmRequest}
+     * before each model call so multi-step Computer/Browser Use loops see every updated screen.
+     */
+    public static com.google.adk.agents.Callbacks.BeforeModelCallbackSync createInLoopVisionCallback() {
+        return (callbackContext, llmRequestBuilder) -> {
+            List<Part> pending = snapshotInLoopMediaParts();
+            if (pending == null || pending.isEmpty()) {
+                return Optional.empty();
+            }
+            // Enforce sliding window cap of at most 2 recent screenshots
+            List<Part> toInject = pending.size() > MAX_IN_LOOP_MEDIA_PARTS
+                    ? pending.subList(pending.size() - MAX_IN_LOOP_MEDIA_PARTS, pending.size())
+                    : pending;
+
+            com.google.adk.models.LlmRequest current = llmRequestBuilder.build();
+            List<Content> existingContents = current.contents();
+            List<Content> updatedContents = new ArrayList<>(existingContents != null ? existingContents : List.of());
+
+            Part headerPart = Part.fromText("[In-loop updated screen capture — latest " + toInject.size() + " frame(s)]");
+            if (!updatedContents.isEmpty()) {
+                Content last = updatedContents.get(updatedContents.size() - 1);
+                String lastRole = last.role().orElse("");
+                if ("user".equalsIgnoreCase(lastRole)) {
+                    List<Part> mergedParts = new ArrayList<>(last.parts().orElse(List.of()));
+                    mergedParts.add(headerPart);
+                    mergedParts.addAll(toInject);
+                    updatedContents.set(updatedContents.size() - 1, Content.builder()
+                            .role("user")
+                            .parts(mergedParts)
+                            .build());
+                    llmRequestBuilder.contents(updatedContents);
+                    return Optional.empty();
+                }
+            }
+
+            List<Part> newUserParts = new ArrayList<>();
+            newUserParts.add(headerPart);
+            newUserParts.addAll(toInject);
+            updatedContents.add(Content.builder()
+                    .role("user")
+                    .parts(newUserParts)
+                    .build());
+            llmRequestBuilder.contents(updatedContents);
+            return Optional.empty();
+        };
+    }
+
     private static final String BASE_AGENT_POLICY =
     "Authority:\n" +
     "- You are an autonomous specialist operating under the Coordinator agent.\n" +
@@ -927,6 +1031,7 @@ public class AgentManager {
                     .model(coordLlm)
                     .tools(coordinatorTools)
                     .planning(coordPlanning)
+                    .beforeModelCallbackSync(createInLoopVisionCallback())
                     .build();
             agents.add(coordinator);
 
@@ -956,7 +1061,8 @@ public class AgentManager {
                         .description(def.getDescription())
                         .instruction(com.mkpro.utils.InstructionSanitizer.sanitize(fullContext + "\n\nSpecific Instruction: " + def.getInstruction()))
                         .model(llm)
-                        .planning(true);
+                        .planning(true)
+                        .beforeModelCallbackSync(createInLoopVisionCallback());
 
                 if (def.getName() != null) {
                     List<BaseTool> toolsForAgent = toolMap.get(def.getName());
@@ -1711,10 +1817,14 @@ public class AgentManager {
             .model(model)
             .tools(request.getTools())
             .planning(true)
+            .beforeModelCallbackSync(createInLoopVisionCallback())
             .build();
 
         final com.mkpro.api.engine.TurnExecutionContext turnCtx =
                 com.mkpro.api.engine.TurnExecutionContext.current();
+        if (turnCtx == null) {
+            clearInLoopMediaParts();
+        }
 
         BaseSessionService effectiveSessionService = (turnCtx != null)
                 ? new com.google.adk.sessions.InMemorySessionService()
@@ -1778,8 +1888,9 @@ public class AgentManager {
             }
         };
 
-        subRunner.runAsync(request.getAgentName(), sessId, content, runConfig)
-            .blockingForEach(event -> {
+        try {
+            subRunner.runAsync(request.getAgentName(), sessId, content, runConfig)
+                .blockingForEach(event -> {
                 if (turnCtx != null && turnCtx.isCancelled()) {
                     return;
                 }
@@ -1851,8 +1962,13 @@ public class AgentManager {
                 }
             });
 
-        // Flush any remaining uncommitted step usage (e.g. partial-only streams)
-        commitStepUsage.run();
+            // Flush any remaining uncommitted step usage (e.g. partial-only streams)
+            commitStepUsage.run();
+        } finally {
+            if (turnCtx == null) {
+                clearInLoopMediaParts();
+            }
+        }
 
         return sessId;
     }

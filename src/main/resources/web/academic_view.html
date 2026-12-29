@@ -4070,6 +4070,23 @@
                 case 'user_message':
                     showRemoteUserCard(msg.sender, msg.text, msg.attachments);
                     break;
+
+                // Real-time Computer Use events
+                case 'computer_frame':
+                    handleComputerFrameWsEvent(msg);
+                    break;
+                case 'computer_control_state':
+                    handleComputerControlStateWsEvent(msg);
+                    break;
+                case 'computer_action_proposal':
+                    handleComputerActionProposalWsEvent(msg);
+                    break;
+                case 'computer_action_approved':
+                    handleComputerActionResolutionWsEvent(msg, true);
+                    break;
+                case 'computer_action_rejected':
+                    handleComputerActionResolutionWsEvent(msg, false);
+                    break;
             }
         }
 
@@ -7852,6 +7869,27 @@ loadSessionsList();
 
         // ========== Live VM / Desktop Screen Viewport Modal ==========
         let vmScreenPollTimer = null;
+        let vmControlPaused = false;
+        let vmControlTripped = false;
+        let vmMacroRecording = false;
+        let vmActiveMacroName = '';
+        let vmPendingProposalId = null;
+        let vmDragStart = null;
+        let vmSuppressNextClick = false;
+        let vmWheelThrottleMs = 0;
+
+        function getMkProCsrfToken() {
+            const meta = document.querySelector('meta[name="mkpro-csrf-token"]');
+            return meta ? (meta.getAttribute('content') || '') : '';
+        }
+
+        function computerApiHeaders(includeJson = true) {
+            const headers = {};
+            if (includeJson) headers['Content-Type'] = 'application/json';
+            const token = getMkProCsrfToken();
+            if (token) headers['X-MkPro-CSRF-Token'] = token;
+            return headers;
+        }
 
         function getVmScreenAlias() {
             const el = document.getElementById('vmScreenAliasInput');
@@ -7870,27 +7908,86 @@ loadSessionsList();
             b.style.display = 'block';
         }
 
+        function updateVmControlButtonsUi() {
+            const pauseBtn = document.getElementById('vmScreenPauseBtn');
+            const stopBtn = document.getElementById('vmScreenStopBtn');
+            const recBtn = document.getElementById('vmScreenRecordBtn');
+
+            if (pauseBtn) {
+                if (vmControlTripped || vmControlPaused) {
+                    pauseBtn.textContent = '▶ Resume';
+                    pauseBtn.className = 'ssh-btn ssh-btn-connect';
+                } else {
+                    pauseBtn.textContent = '⏸ Pause';
+                    pauseBtn.className = 'ssh-btn ssh-btn-cancel';
+                }
+            }
+            if (stopBtn) {
+                stopBtn.textContent = vmControlTripped ? '🛑 STOPPED' : '🛑 Emergency STOP';
+                stopBtn.style.opacity = vmControlTripped ? '1' : '0.95';
+            }
+            if (recBtn) {
+                if (vmMacroRecording) {
+                    recBtn.textContent = '⏹ Stop Macro';
+                    recBtn.className = 'ssh-btn ssh-btn-disconnect';
+                } else {
+                    recBtn.textContent = '⏺ Record Macro';
+                    recBtn.className = 'ssh-btn ssh-btn-cancel';
+                }
+            }
+        }
+
+        function resolveVmModeBadgeText(data) {
+            if (!data) return 'VM_ONLY';
+            if (data.mode === 'docker' || data.backend === 'docker') return 'DOCKER';
+            if (data.computerUseMode) return String(data.computerUseMode).toUpperCase();
+            if (data.mode === 'local_autonomous') return 'LOCAL_AUTONOMOUS';
+            if (data.mode === 'local' || data.mode === 'local_supervised') return 'LOCAL_SUPERVISED';
+            return 'VM_ONLY';
+        }
+
         function updateVmScreenUiFromResponse(data) {
             if (!data) return;
             const badge = document.getElementById('vmScreenStatusBadge');
+            const modeBadge = document.getElementById('vmScreenModeBadge');
             const modeSel = document.getElementById('vmScreenModeSelect');
             const metaEl = document.getElementById('vmScreenActionMeta');
             const img = document.getElementById('vmScreenImage');
             const emptyEl = document.getElementById('vmScreenEmptyState');
 
+            if (typeof data.paused === 'boolean') vmControlPaused = data.paused;
+            if (typeof data.killSwitchTripped === 'boolean') vmControlTripped = data.killSwitchTripped;
+            if (typeof data.tripped === 'boolean') vmControlTripped = data.tripped;
+            if (typeof data.recordingMacro === 'boolean') vmMacroRecording = data.recordingMacro;
+            if (typeof data.activeMacroName === 'string') vmActiveMacroName = data.activeMacroName;
+            updateVmControlButtonsUi();
+
             if (data.mode && modeSel) {
-                modeSel.value = data.mode;
+                const m = data.mode === 'local' ? 'local_supervised' : data.mode;
+                if ([...modeSel.options].some(o => o.value === m)) {
+                    modeSel.value = m;
+                }
+            }
+            if (modeBadge) {
+                const label = resolveVmModeBadgeText(data);
+                modeBadge.textContent = label;
+                modeBadge.style.background = label === 'LOCAL_AUTONOMOUS' ? 'rgba(239,68,68,0.2)'
+                    : (label === 'LOCAL_SUPERVISED' ? 'rgba(245,158,11,0.2)' : 'rgba(16,185,129,0.16)');
+                modeBadge.style.color = label === 'LOCAL_AUTONOMOUS' ? '#ef4444'
+                    : (label === 'LOCAL_SUPERVISED' ? '#f59e0b' : '#10b981');
             }
             if (badge) {
                 const modeLabel = (data.mode || 'vm').toUpperCase();
                 const disp = data.display || ':99';
                 const res = (data.width && data.height) ? `${data.width}x${data.height}` : '1280x800';
-                const conn = data.sshConnected ? 'SSH OK' : (data.mode === 'local' ? 'LOCAL' : 'SSH OFF');
+                const conn = data.sshConnected ? 'SSH OK' : (data.dockerRunning ? 'DOCKER UP' : (String(data.mode || '').startsWith('local') ? 'LOCAL' : 'SSH OFF'));
                 const xvfb = data.xvfbRunning ? ' • Xvfb UP' : '';
-                badge.textContent = `${modeLabel} ${disp} (${res}) • ${conn}${xvfb}`;
+                const stateTag = vmControlTripped ? ' • 🛑 STOPPED' : (vmControlPaused ? ' • ⏸ PAUSED' : '');
+                badge.textContent = `${modeLabel} ${disp} (${res}) • ${conn}${xvfb}${stateTag}`;
             }
             if (metaEl && data.lastAction) {
-                metaEl.textContent = `Last action: ${data.lastAction}`;
+                const diffStr = (typeof data.lastDiffPercent === 'number') ? ` (diff ${data.lastDiffPercent}%)` : '';
+                metaEl.textContent = `Last action: ${data.lastAction}${diffStr}`;
             }
             if (data.lastFrameBase64 && img) {
                 img.src = 'data:image/png;base64,' + data.lastFrameBase64;
@@ -7899,10 +7996,95 @@ loadSessionsList();
             }
         }
 
+        function handleComputerFrameWsEvent(msg) {
+            if (!msg) return;
+            const img = document.getElementById('vmScreenImage');
+            const emptyEl = document.getElementById('vmScreenEmptyState');
+            const metaEl = document.getElementById('vmScreenActionMeta');
+            if (msg.frame_base64 && img) {
+                img.src = 'data:image/png;base64,' + msg.frame_base64;
+                img.style.display = 'block';
+                if (emptyEl) emptyEl.style.display = 'none';
+            }
+            if (metaEl && msg.action) {
+                const diffPart = (msg.diff_percent !== undefined && msg.diff_percent !== null) ? ` • diff ${msg.diff_percent}%` : '';
+                metaEl.textContent = `Live: ${msg.action}${diffPart}`;
+            }
+            if (msg.mode) {
+                updateVmScreenUiFromResponse({ mode: msg.mode, backend: msg.backend, width: Number(msg.width) || 0, height: Number(msg.height) || 0 });
+            }
+        }
+
+        function handleComputerControlStateWsEvent(msg) {
+            if (!msg) return;
+            vmControlTripped = !!msg.tripped;
+            vmControlPaused = !!msg.paused;
+            updateVmControlButtonsUi();
+            updateVmScreenUiFromResponse({ computerUseMode: msg.mode, tripped: vmControlTripped, paused: vmControlPaused });
+            if (vmControlTripped) {
+                showVmScreenBanner(`🛑 EMERGENCY STOP ACTIVE: ${msg.reason || 'Kill-switch tripped'}`, 'error');
+            } else if (vmControlPaused) {
+                showVmScreenBanner(`⏸ Computer Use PAUSED: ${msg.reason || 'Operator pause'}`, 'info');
+            } else if (msg.reason) {
+                showVmScreenBanner(`▶ ${msg.reason}`, 'success');
+            }
+        }
+
+        function handleComputerActionProposalWsEvent(msg) {
+            if (!msg || !msg.id) return;
+            vmPendingProposalId = msg.id;
+            const bar = document.getElementById('vmScreenApprovalBar');
+            const textEl = document.getElementById('vmScreenApprovalText');
+            if (textEl) {
+                textEl.textContent = `⚠️ LOCAL_SUPERVISED Approval Required: ${msg.summary || (msg.action + '(' + (msg.target || '') + ')')}`;
+            }
+            if (bar) {
+                bar.style.display = 'flex';
+            }
+            // Auto-open viewport or notify in banner so operator sees pending approval immediately
+            showVmScreenBanner(`Approval required [${msg.id}]: ${msg.summary || msg.action}`, 'info');
+        }
+
+        function handleComputerActionResolutionWsEvent(msg, approved) {
+            if (!msg) return;
+            const bar = document.getElementById('vmScreenApprovalBar');
+            if (bar && (!vmPendingProposalId || vmPendingProposalId === msg.id)) {
+                bar.style.display = 'none';
+                vmPendingProposalId = null;
+            }
+            showVmScreenBanner(
+                approved ? `✓ Approved action: ${msg.action || msg.id}` : `✕ Rejected action: ${msg.action || msg.id} (${msg.reason || 'rejected'})`,
+                approved ? 'success' : 'error'
+            );
+        }
+
+        async function resolveVmProposalFromUi(approve) {
+            if (!vmPendingProposalId) return;
+            const id = vmPendingProposalId;
+            try {
+                const endpoint = approve ? '/api/computer/approve' : '/api/computer/reject';
+                const resp = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify({ id, reason: approve ? 'approved_via_web_ui' : 'rejected_via_web_ui' })
+                });
+                const data = await resp.json();
+                const bar = document.getElementById('vmScreenApprovalBar');
+                if (bar) bar.style.display = 'none';
+                vmPendingProposalId = null;
+                showVmScreenBanner(approve ? `✓ Approved (${id})` : `✕ Rejected (${id})`, approve ? 'success' : 'error');
+                return data;
+            } catch (e) {
+                showVmScreenBanner('Approval request failed: ' + e.message, 'error');
+            }
+        }
+
         async function refreshVmScreenStatus(silent = false) {
             try {
                 const alias = getVmScreenAlias();
-                const resp = await fetch('/api/computer/status?alias=' + encodeURIComponent(alias));
+                const resp = await fetch('/api/computer/status?alias=' + encodeURIComponent(alias), {
+                    headers: computerApiHeaders(false)
+                });
                 if (!resp.ok) return;
                 const data = await resp.json();
                 updateVmScreenUiFromResponse(data);
@@ -7936,19 +8118,21 @@ loadSessionsList();
 
         async function initVmDesktopFromUi() {
             const alias = getVmScreenAlias();
-            showVmScreenBanner(`Initializing Xvfb (:99) + Openbox on SSH alias '${alias}'...`, 'info');
+            const modeSel = document.getElementById('vmScreenModeSelect');
+            const backend = (modeSel && modeSel.value === 'docker') ? 'docker' : 'ssh';
+            showVmScreenBanner(backend === 'docker' ? 'Initializing Docker Desktop container...' : `Initializing Xvfb (:99) + Openbox on SSH alias '${alias}'...`, 'info');
             try {
                 const resp = await fetch('/api/computer/init', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ alias })
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify({ alias, backend })
                 });
                 const data = await resp.json();
                 updateVmScreenUiFromResponse(data);
                 if (data.status === 'error' || data.error) {
-                    showVmScreenBanner(data.error || 'Failed to initialize VM desktop.', 'error');
+                    showVmScreenBanner(data.error || 'Failed to initialize desktop.', 'error');
                 } else {
-                    showVmScreenBanner('VM Desktop (:99) initialized and ready.', 'success');
+                    showVmScreenBanner('Desktop initialized and ready.', 'success');
                 }
             } catch (e) {
                 showVmScreenBanner('Init failed: ' + e.message, 'error');
@@ -7961,7 +8145,7 @@ loadSessionsList();
             try {
                 const resp = await fetch('/api/computer/screenshot', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: computerApiHeaders(true),
                     body: JSON.stringify({ alias })
                 });
                 const data = await resp.json();
@@ -7976,13 +8160,138 @@ loadSessionsList();
             }
         }
 
+        async function toggleVmPauseFromUi() {
+            try {
+                const endpoint = (vmControlPaused || vmControlTripped) ? '/api/computer/resume' : '/api/computer/control';
+                const payload = (vmControlPaused || vmControlTripped) ? {} : { command: 'pause', reason: 'Paused via Web UI' };
+                const resp = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json();
+                updateVmScreenUiFromResponse(data);
+                showVmScreenBanner(vmControlPaused ? '⏸ Automation paused.' : '▶ Automation resumed.', vmControlPaused ? 'info' : 'success');
+            } catch (e) {
+                showVmScreenBanner('Control error: ' + e.message, 'error');
+            }
+        }
+
+        async function emergencyStopVmFromUi() {
+            try {
+                const resp = await fetch('/api/computer/stop', {
+                    method: 'POST',
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify({ reason: 'Emergency STOP clicked in Web UI' })
+                });
+                const data = await resp.json();
+                updateVmScreenUiFromResponse(data);
+                showVmScreenBanner('🛑 EMERGENCY STOP tripped! Click ▶ Resume to re-enable.', 'error');
+            } catch (e) {
+                showVmScreenBanner('Emergency stop error: ' + e.message, 'error');
+            }
+        }
+
+        async function inspectVmUiFromUi() {
+            const alias = getVmScreenAlias();
+            showVmScreenBanner('🔍 Inspecting desktop Accessibility Tree (Desktop SoM)...', 'info');
+            try {
+                const resp = await fetch('/api/computer/inspect', {
+                    method: 'POST',
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify({ alias })
+                });
+                const data = await resp.json();
+                updateVmScreenUiFromResponse(data);
+                if (data.status === 'error' || data.error) {
+                    showVmScreenBanner(data.error || 'UI inspection failed.', 'error');
+                } else {
+                    showVmScreenBanner(`🔍 Desktop SoM ready: ${data.element_count || 0} clickable controls detected.`, 'success');
+                }
+            } catch (e) {
+                showVmScreenBanner('Inspect UI failed: ' + e.message, 'error');
+            }
+        }
+
+        async function toggleVmMacroRecordFromUi() {
+            const alias = getVmScreenAlias();
+            try {
+                if (!vmMacroRecording) {
+                    const name = prompt('Enter macro name to record:', 'workflow_' + Date.now().toString().slice(-4));
+                    if (!name || !name.trim()) return;
+                    const resp = await fetch('/api/computer/macros', {
+                        method: 'POST',
+                        headers: computerApiHeaders(true),
+                        body: JSON.stringify({ action: 'record_start', name: name.trim(), alias })
+                    });
+                    const data = await resp.json();
+                    if (data.status === 'ok') {
+                        vmMacroRecording = true;
+                        vmActiveMacroName = data.name || name.trim();
+                        updateVmControlButtonsUi();
+                        showVmScreenBanner(`⏺ Recording macro '${vmActiveMacroName}'... Perform actions then click ⏹ Stop Macro.`, 'info');
+                    } else {
+                        showVmScreenBanner(data.error || 'Failed to start macro recording.', 'error');
+                    }
+                } else {
+                    const resp = await fetch('/api/computer/macros', {
+                        method: 'POST',
+                        headers: computerApiHeaders(true),
+                        body: JSON.stringify({ action: 'record_stop', alias })
+                    });
+                    const data = await resp.json();
+                    vmMacroRecording = false;
+                    vmActiveMacroName = '';
+                    updateVmControlButtonsUi();
+                    if (data.status === 'ok') {
+                        showVmScreenBanner(`⏹ Saved macro '${data.name}' (${data.stepCount || 0} steps).`, 'success');
+                    } else {
+                        showVmScreenBanner(data.error || 'Failed to stop macro recording.', 'error');
+                    }
+                }
+            } catch (e) {
+                showVmScreenBanner('Macro error: ' + e.message, 'error');
+            }
+        }
+
+        async function replayVmMacroFromUi() {
+            const alias = getVmScreenAlias();
+            try {
+                const listResp = await fetch('/api/computer/macros', { headers: computerApiHeaders(false) });
+                const listData = await listResp.json();
+                const macros = listData.macros || [];
+                if (macros.length === 0) {
+                    showVmScreenBanner('No saved macros found. Click ⏺ Record Macro first.', 'info');
+                    return;
+                }
+                const names = macros.map(m => `${m.name} (${m.stepCount} steps)`).join('\n');
+                const chosen = prompt(`Saved macros:\n${names}\n\nEnter macro name to replay:`, macros[macros.length - 1].name);
+                if (!chosen || !chosen.trim()) return;
+                showVmScreenBanner(`▶ Replaying macro '${chosen.trim()}'...`, 'info');
+                const resp = await fetch('/api/computer/macros', {
+                    method: 'POST',
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify({ action: 'replay', name: chosen.trim(), alias })
+                });
+                const data = await resp.json();
+                updateVmScreenUiFromResponse(data);
+                if (data.status === 'error' || data.error) {
+                    showVmScreenBanner(data.error || 'Macro replay failed.', 'error');
+                } else {
+                    showVmScreenBanner(`✓ Macro '${chosen.trim()}' replayed (${data.steps_executed || 0} steps).`, 'success');
+                }
+            } catch (e) {
+                showVmScreenBanner('Macro replay error: ' + e.message, 'error');
+            }
+        }
+
         async function executeVmScreenAction(payload) {
             const alias = getVmScreenAlias();
             const body = Object.assign({ alias }, payload);
             try {
                 const resp = await fetch('/api/computer/action', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: computerApiHeaders(true),
                     body: JSON.stringify(body)
                 });
                 const data = await resp.json();
@@ -8002,24 +8311,68 @@ loadSessionsList();
             executeVmScreenAction({ action: 'mode', mode });
         }
 
-        function handleVmScreenClick(e) {
+        function vmImageNormCoords(e) {
             const img = document.getElementById('vmScreenImage');
-            if (!img || !img.clientWidth || !img.clientHeight) return;
-            const normX = Math.round((e.offsetX / img.clientWidth) * 1000);
-            const normY = Math.round((e.offsetY / img.clientHeight) * 1000);
+            if (!img || !img.clientWidth || !img.clientHeight) return null;
+            return {
+                x: Math.max(0, Math.min(1000, Math.round((e.offsetX / img.clientWidth) * 1000))),
+                y: Math.max(0, Math.min(1000, Math.round((e.offsetY / img.clientHeight) * 1000)))
+            };
+        }
+
+        function handleVmScreenMouseDown(e) {
+            const clickModeEl = document.getElementById('vmScreenClickTypeSelect');
+            if (!clickModeEl || clickModeEl.value !== 'drag') return;
+            const pt = vmImageNormCoords(e);
+            if (!pt) return;
+            e.preventDefault();
+            vmDragStart = pt;
+            showVmScreenBanner(`Drag start at (${pt.x}, ${pt.y}) — release to drop...`, 'info');
+        }
+
+        function handleVmScreenMouseUp(e) {
+            if (!vmDragStart) return;
+            const pt = vmImageNormCoords(e);
+            const start = vmDragStart;
+            vmDragStart = null;
+            vmSuppressNextClick = true;
+            if (!pt) return;
+            showVmScreenBanner(`Dispatching drag (${start.x},${start.y}) → (${pt.x},${pt.y})...`, 'info');
+            executeVmScreenAction({ action: 'drag', from_x: start.x, from_y: start.y, x: pt.x, y: pt.y });
+        }
+
+        function handleVmScreenWheel(e) {
+            const pt = vmImageNormCoords(e);
+            if (!pt) return;
+            e.preventDefault();
+            const now = Date.now();
+            if (now - vmWheelThrottleMs < 180) return;
+            vmWheelThrottleMs = now;
+            const dx = e.deltaX ? Math.max(-5, Math.min(5, Math.round(e.deltaX / 60))) : 0;
+            const dy = e.deltaY ? Math.max(-5, Math.min(5, Math.round(e.deltaY / 60) || (e.deltaY > 0 ? 1 : -1))) : 0;
+            if (dx === 0 && dy === 0) return;
+            executeVmScreenAction({ action: 'scroll', x: pt.x, y: pt.y, dx, dy });
+        }
+
+        function handleVmScreenClick(e) {
+            if (vmSuppressNextClick) {
+                vmSuppressNextClick = false;
+                return;
+            }
+            const pt = vmImageNormCoords(e);
+            if (!pt) return;
             const clickModeEl = document.getElementById('vmScreenClickTypeSelect');
             const clickAction = clickModeEl ? clickModeEl.value : 'click';
-            showVmScreenBanner(`Dispatching ${clickAction} at norm (${normX}, ${normY})...`, 'info');
-            executeVmScreenAction({ action: clickAction, x: normX, y: normY });
+            if (clickAction === 'drag') return;
+            showVmScreenBanner(`Dispatching ${clickAction} at norm (${pt.x}, ${pt.y})...`, 'info');
+            executeVmScreenAction({ action: clickAction, x: pt.x, y: pt.y });
         }
 
         function handleVmScreenMouseMove(e) {
-            const img = document.getElementById('vmScreenImage');
             const coordEl = document.getElementById('vmScreenHoverCoords');
-            if (!img || !coordEl || !img.clientWidth || !img.clientHeight) return;
-            const normX = Math.max(0, Math.min(1000, Math.round((e.offsetX / img.clientWidth) * 1000)));
-            const normY = Math.max(0, Math.min(1000, Math.round((e.offsetY / img.clientHeight) * 1000)));
-            coordEl.textContent = `norm: (${normX}, ${normY})`;
+            const pt = vmImageNormCoords(e);
+            if (!pt || !coordEl) return;
+            coordEl.textContent = `norm: (${pt.x}, ${pt.y})`;
         }
 
         function openVmUrlFromUi() {
@@ -8353,35 +8706,63 @@ loadSessionsList();
 
     <!-- Live VM / Desktop Screen Viewport Modal with Interactive Click-Through -->
     <div class="ssh-modal-overlay" id="vmScreenModalOverlay" onclick="if(event.target===this) closeVmScreenModal()">
-        <div class="ssh-modal-card" style="max-width:1040px; width:96vw; max-height:92vh;">
+        <div class="ssh-modal-card" style="max-width:1080px; width:96vw; max-height:92vh;">
             <div class="ssh-modal-header" style="flex-wrap:wrap; gap:10px;">
-                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                     <h3 style="margin:0; font-size:14px; font-weight:600; display:flex; align-items:center; gap:6px;">
                         <span>🖥️ Live VM / Desktop Viewport</span>
                     </h3>
+                    <span id="vmScreenModeBadge" class="mc-scope-badge project" style="font-size:10px; padding:3px 7px; font-weight:700;">VM_ONLY</span>
                     <span id="vmScreenStatusBadge" class="mc-scope-badge project" style="font-size:11px; padding:3px 8px;">VM :99 (1280x800)</span>
                     <span id="vmScreenHoverCoords" style="font-family:'JetBrains Mono',monospace; font-size:11px; opacity:0.75;">norm: (500, 500)</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <input type="text" id="vmScreenAliasInput" class="mc-input" value="default" placeholder="SSH alias" title="SSH Session Alias" style="width:90px; padding:4px 8px; font-size:11px;" />
+                    <input type="text" id="vmScreenAliasInput" class="mc-input" value="default" placeholder="SSH alias" title="SSH Session Alias" style="width:86px; padding:4px 8px; font-size:11px;" />
                     <select id="vmScreenModeSelect" class="mc-select" onchange="switchVmScreenMode(this.value)" style="padding:4px 8px; font-size:11px;" title="Execution Target Mode">
-                        <option value="vm">Mode: VM (:99)</option>
-                        <option value="local">Mode: Local Desktop</option>
+                        <option value="vm">VM_ONLY (SSH :99)</option>
+                        <option value="docker">DOCKER Desktop</option>
+                        <option value="local_supervised">LOCAL_SUPERVISED</option>
+                        <option value="local_autonomous">LOCAL_AUTONOMOUS</option>
                     </select>
-                    <select id="vmScreenClickTypeSelect" class="mc-select" style="padding:4px 8px; font-size:11px;" title="Click Action Mode">
+                    <select id="vmScreenClickTypeSelect" class="mc-select" style="padding:4px 8px; font-size:11px;" title="Pointer Action Mode">
                         <option value="click">🖱️ Left Click</option>
                         <option value="double_click">🖱️ Double Click</option>
+                        <option value="triple_click">🖱️ Triple Click</option>
                         <option value="right_click">🖱️ Right Click</option>
+                        <option value="middle_click">🖱️ Middle Click</option>
+                        <option value="drag">🧲 Drag</option>
                         <option value="move">🎯 Move Only</option>
                     </select>
-                    <button class="ssh-btn ssh-btn-connect" onclick="initVmDesktopFromUi()" style="padding:5px 10px; font-size:11px;">⚡ Init VM (:99)</button>
-                    <button class="ssh-btn ssh-btn-cancel" onclick="captureVmScreenFromUi()" style="padding:5px 10px; font-size:11px;">🔄 Capture Screen</button>
+                    <button class="ssh-btn ssh-btn-connect" onclick="initVmDesktopFromUi()" style="padding:5px 10px; font-size:11px;">⚡ Init</button>
+                    <button class="ssh-btn ssh-btn-cancel" onclick="captureVmScreenFromUi()" style="padding:5px 10px; font-size:11px;">🔄 Capture</button>
                     <button class="ssh-modal-close-btn" onclick="closeVmScreenModal()" title="Close (Esc)">✕</button>
                 </div>
             </div>
 
             <div class="ssh-modal-body" style="flex:1; overflow-y:auto; gap:10px; padding:12px 16px;">
                 <div class="ssh-status-banner" id="vmScreenStatusBanner" style="display:none;"></div>
+
+                <!-- Inline LOCAL_SUPERVISED Action Approval Bar -->
+                <div id="vmScreenApprovalBar" style="display:none; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:8px 12px; border-radius:8px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.5);">
+                    <span id="vmScreenApprovalText" style="font-size:12px; font-weight:600; font-family:'JetBrains Mono',monospace;">⚠️ Approval required</span>
+                    <div style="display:flex; gap:6px;">
+                        <button class="ssh-btn ssh-btn-connect" onclick="resolveVmProposalFromUi(true)" style="padding:4px 12px; font-size:11px;">✓ Approve</button>
+                        <button class="ssh-btn ssh-btn-disconnect" onclick="resolveVmProposalFromUi(false)" style="padding:4px 12px; font-size:11px;">✕ Reject</button>
+                    </div>
+                </div>
+
+                <!-- Sleek Computer Use Control Bar -->
+                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; justify-content:space-between; background:var(--bg); padding:7px 10px; border-radius:8px; border:1px solid rgba(128,128,128,0.2);">
+                    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                        <button id="vmScreenPauseBtn" class="ssh-btn ssh-btn-cancel" onclick="toggleVmPauseFromUi()" style="padding:5px 10px; font-size:11px;">⏸ Pause</button>
+                        <button id="vmScreenStopBtn" class="ssh-btn ssh-btn-disconnect" onclick="emergencyStopVmFromUi()" style="padding:5px 10px; font-size:11px; font-weight:700;">🛑 Emergency STOP</button>
+                        <button id="vmScreenInspectBtn" class="ssh-btn ssh-btn-cancel" onclick="inspectVmUiFromUi()" style="padding:5px 10px; font-size:11px;">🔍 Inspect UI (SoM)</button>
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                        <button id="vmScreenRecordBtn" class="ssh-btn ssh-btn-cancel" onclick="toggleVmMacroRecordFromUi()" style="padding:5px 10px; font-size:11px;">⏺ Record Macro</button>
+                        <button class="ssh-btn ssh-btn-cancel" onclick="replayVmMacroFromUi()" style="padding:5px 10px; font-size:11px;">▶ Replay Macro</button>
+                    </div>
+                </div>
 
                 <!-- Quick URL & Keyboard / Scroll Bar -->
                 <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; background:var(--bg); padding:8px 10px; border-radius:8px; border:1px solid rgba(128,128,128,0.18);">
@@ -8408,17 +8789,21 @@ loadSessionsList();
                     <div id="vmScreenEmptyState" style="color:#94a3b8; font-family:'JetBrains Mono',monospace; font-size:12px; text-align:center; padding:40px 20px;">
                         <div style="font-size:28px; margin-bottom:10px;">🖥️</div>
                         <div>No desktop frame captured yet.</div>
-                        <div style="margin-top:6px; opacity:0.75;">Click <strong>⚡ Init VM (:99)</strong> (when SSH is connected) or <strong>🔄 Capture Screen</strong>, or click anywhere on the image once loaded to interact directly.</div>
+                        <div style="margin-top:6px; opacity:0.75;">Click <strong>⚡ Init</strong> (SSH VM or Docker) or <strong>🔄 Capture</strong>. Supports click, wheel scroll, drag mode, Desktop SoM inspection, and real-time WebSocket frames.</div>
                     </div>
                     <img id="vmScreenImage" src="" alt="VM Desktop Screen"
+                         draggable="false"
                          onclick="handleVmScreenClick(event)"
+                         onmousedown="handleVmScreenMouseDown(event)"
+                         onmouseup="handleVmScreenMouseUp(event)"
+                         onwheel="handleVmScreenWheel(event)"
                          onmousemove="handleVmScreenMouseMove(event)"
                          style="display:none; width:100%; height:auto; max-height:66vh; object-fit:fill; cursor:crosshair; user-select:none;" />
                 </div>
             </div>
 
             <div class="ssh-modal-footer">
-                <span id="vmScreenActionMeta" style="font-size:11px; opacity:0.8; font-family:'JetBrains Mono',monospace;">Click anywhere on the viewport image to dispatch normalized [0..1000] click coordinates.</span>
+                <span id="vmScreenActionMeta" style="font-size:11px; opacity:0.8; font-family:'JetBrains Mono',monospace;">Click, wheel-scroll, or drag on the viewport image to dispatch normalized [0..1000] actions.</span>
                 <div class="ssh-footer-actions" style="margin-left:auto;">
                     <button class="ssh-btn ssh-btn-cancel" onclick="closeVmScreenModal()">Close</button>
                 </div>

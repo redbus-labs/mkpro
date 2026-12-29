@@ -414,6 +414,13 @@ public final class AnthropicMessagesAdapter {
         if (root.has("tools") && root.get("tools").isArray()) {
             for (JsonNode toolNode : root.get("tools")) {
                 if (!toolNode.isObject()) continue;
+                if (ComputerUseProtocolBridge.isComputerTool(toolNode)) {
+                    CanonicalDtos.ClientToolDefinition computerDef = ComputerUseProtocolBridge.toClientToolDefinition(toolNode);
+                    if (computerDef != null) {
+                        tools.add(computerDef);
+                    }
+                    continue;
+                }
                 String name = toolNode.path("name").asText("").trim();
                 if (name.isEmpty()) {
                     continue;

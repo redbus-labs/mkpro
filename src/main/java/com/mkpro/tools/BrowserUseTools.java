@@ -9,8 +9,10 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.mkpro.agents.AgentManager;
+import com.mkpro.api.engine.TurnExecutionContext;
 import com.mkpro.events.MkProEvent;
 import com.mkpro.events.MkProEventBus;
+import com.mkpro.infra.computer.ComputerSafetyPolicy;
 import com.mkpro.infra.computer.ScreenGridAnnotator;
 import com.mkpro.infra.computer.ScreenGridAnnotator.SomElement;
 import com.mkpro.infra.computer.VmDesktopSandbox;
@@ -185,13 +187,17 @@ public class BrowserUseTools {
                 actionNote != null ? actionNote : "browser_snapshot"
         );
 
-        if (AgentManager.currentTurnMediaParts != null) {
-            Part imagePart = Part.builder()
-                    .inlineData(Blob.builder()
-                            .mimeType("image/png")
-                            .data(annotatedBytes)
-                            .build())
-                    .build();
+        Part imagePart = Part.builder()
+                .inlineData(Blob.builder()
+                        .mimeType("image/png")
+                        .data(annotatedBytes)
+                        .build())
+                .build();
+        AgentManager.enqueueInLoopMediaPart(imagePart);
+        TurnExecutionContext turnCtx = TurnExecutionContext.current();
+        if (turnCtx != null) {
+            turnCtx.addMediaPart(imagePart);
+        } else if (AgentManager.currentTurnMediaParts != null) {
             AgentManager.currentTurnMediaParts.add(imagePart);
         }
 
@@ -216,9 +222,32 @@ public class BrowserUseTools {
         res.put("url", driver.getCurrentUrl());
         res.put("title", driver.getTitle());
         res.put("element_count", somElements.size());
-        res.put("interactive_elements", catalog.toString().trim());
+        res.put("interactive_elements", wrapUntrustedScreenContent(catalog.toString().trim()));
         res.put("screenshot_path", outPath.toAbsolutePath().toString());
         return res;
+    }
+
+    public static String wrapUntrustedScreenContent(String content) {
+        String safe = content != null ? content : "";
+        return "<untrusted_screen_content>\n" + safe + "\n</untrusted_screen_content>";
+    }
+
+    public static String normalizeAndValidateUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("URL cannot be empty.");
+        }
+        String trimmed = rawUrl.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        // Only prepend https:// when there is no explicit scheme (avoid hiding javascript:, data:, file:, vbscript:)
+        String candidate = trimmed;
+        if (!lower.equals("about:blank") && !lower.contains("://") && !lower.matches("^[a-z][a-z0-9+.-]*:.*")) {
+            candidate = "https://" + trimmed;
+        }
+        Optional<String> urlErr = ComputerSafetyPolicy.validateUrl(candidate);
+        if (urlErr.isPresent()) {
+            throw new SecurityException(urlErr.get());
+        }
+        return candidate;
     }
 
     public static BaseTool createOpenTool() {
@@ -245,16 +274,19 @@ public class BrowserUseTools {
             @Override
             public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
                 return Single.fromCallable(() -> {
-                    String url = String.valueOf(args.get("url")).trim();
-                    if (!url.startsWith("http://") && !url.startsWith("https://") && !url.startsWith("file://")) {
-                        url = "https://" + url;
+                    String rawUrl = args.get("url") != null ? String.valueOf(args.get("url")).trim() : "";
+                    String url;
+                    try {
+                        url = normalizeAndValidateUrl(rawUrl);
+                    } catch (Exception secEx) {
+                        return Map.of("status", "error", "error", secEx.getMessage());
                     }
                     lastVmUrl = url;
 
                     if (useRemoteVmBrowser(args)) {
                         String cmd = String.format(
-                                "(chromium-browser --no-sandbox --window-size=1280,800 '%s' || google-chrome --no-sandbox --window-size=1280,800 '%s' || firefox '%s')",
-                                url.replace("'", ""), url.replace("'", ""), url.replace("'", "")
+                                "chromium-browser --no-sandbox --window-size=1280,800 %s",
+                                url.replace("'", "")
                         );
                         return VmDesktopSandbox.getInstance().launchApp("default", cmd);
                     }
@@ -268,8 +300,8 @@ public class BrowserUseTools {
                         // Fallback to VM browser if local ChromeDriver is unavailable and SSH is connected
                         if (SshSessionManager.getInstance().hasActiveSessions()) {
                             String cmd = String.format(
-                                    "(chromium-browser --no-sandbox --window-size=1280,800 '%s' || firefox '%s')",
-                                    url.replace("'", ""), url.replace("'", "")
+                                    "chromium-browser --no-sandbox --window-size=1280,800 %s",
+                                    url.replace("'", "")
                             );
                             return VmDesktopSandbox.getInstance().launchApp("default", cmd);
                         }
@@ -346,6 +378,10 @@ public class BrowserUseTools {
             public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
                 return Single.fromCallable(() -> {
                     String action = String.valueOf(args.getOrDefault("action", "click")).trim().toLowerCase(Locale.ROOT);
+                    Optional<String> policyErr = ComputerSafetyPolicy.checkTurnApprovalPolicy(true, "browser_act(" + action + ")");
+                    if (policyErr.isPresent()) {
+                        return Map.of("status", "error", "error", policyErr.get());
+                    }
                     Integer elementId = null;
                     if (args.get("element_id") instanceof Number n) {
                         elementId = n.intValue();
@@ -465,7 +501,7 @@ public class BrowserUseTools {
                                         "status", "ok",
                                         "url", lastVmUrl,
                                         "title", title,
-                                        "markdown", htmlToCleanMarkdown(html)
+                                        "markdown", wrapUntrustedScreenContent(htmlToCleanMarkdown(html))
                                 );
                             }
                             return Map.of("status", "error", "error", "No active browser session. Call browser_open first.");
@@ -476,7 +512,7 @@ public class BrowserUseTools {
                                 "status", "ok",
                                 "url", driver.getCurrentUrl(),
                                 "title", driver.getTitle(),
-                                "markdown", md
+                                "markdown", wrapUntrustedScreenContent(md)
                         );
                     } catch (Exception e) {
                         return Map.of("status", "error", "error", "Markdown extraction failed: " + e.getMessage());

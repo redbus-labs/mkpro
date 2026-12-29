@@ -650,6 +650,7 @@ public class ApiTurnExecutor {
                 .model(llm)
                 .tools(tools)
                 .planning(true)
+                .beforeModelCallbackSync(AgentManager.createInLoopVisionCallback())
                 .build();
 
         Runner.Builder runnerBuilder = Runner.builder()

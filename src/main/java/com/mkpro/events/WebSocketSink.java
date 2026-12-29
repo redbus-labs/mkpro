@@ -1,5 +1,10 @@
 package com.mkpro.events;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.mkpro.infra.computer.ComputerUseKillSwitch;
+import com.mkpro.infra.computer.VmDesktopSandbox;
 import com.mkpro.web.WebChatServer;
 
 /**
@@ -7,6 +12,8 @@ import com.mkpro.web.WebChatServer;
  * Uses the existing WebChatServer broadcast infrastructure.
  */
 public class WebSocketSink implements MkProEventListener {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final WebChatServer webChatServer;
 
@@ -91,15 +98,15 @@ public class WebSocketSink implements MkProEventListener {
                 EditProposal proposal = event.getEditProposal();
                 if (proposal != null) {
                     // Send structured diff to web UI
-                    com.fasterxml.jackson.databind.node.ObjectNode msg = new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
+                    ObjectNode msg = MAPPER.createObjectNode();
                     msg.put("type", "edit_proposal");
                     msg.put("id", proposal.getId());
                     msg.put("path", proposal.getFilePath());
                     msg.put("isNewFile", proposal.isNewFile());
 
-                    com.fasterxml.jackson.databind.node.ArrayNode diffArray = msg.putArray("diff");
+                    ArrayNode diffArray = msg.putArray("diff");
                     for (EditProposal.DiffLine line : proposal.getDiffLines()) {
-                        com.fasterxml.jackson.databind.node.ObjectNode dl = diffArray.addObject();
+                        ObjectNode dl = diffArray.addObject();
                         dl.put("type", line.getType().name());
                         dl.put("text", line.getText());
                         dl.put("line", line.getLineNumber());
@@ -109,17 +116,93 @@ public class WebSocketSink implements MkProEventListener {
                 }
             }
             case EDIT_APPROVED -> {
-                com.fasterxml.jackson.databind.node.ObjectNode msg = new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
+                ObjectNode msg = MAPPER.createObjectNode();
                 msg.put("type", "edit_approved");
                 msg.put("id", event.get("id"));
                 msg.put("path", event.get("path"));
                 webChatServer.broadcast(msg);
             }
             case EDIT_REJECTED -> {
-                com.fasterxml.jackson.databind.node.ObjectNode msg = new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
+                ObjectNode msg = MAPPER.createObjectNode();
                 msg.put("type", "edit_rejected");
                 msg.put("id", event.get("id"));
                 msg.put("path", event.get("path"));
+                webChatServer.broadcast(msg);
+            }
+            case COMPUTER_FRAME -> {
+                ObjectNode msg = MAPPER.createObjectNode();
+                msg.put("type", "computer_frame");
+                String frameB64 = "";
+                try {
+                    String b64 = VmDesktopSandbox.INSTANCE.getLastFrameBase64();
+                    if (b64 != null) frameB64 = b64;
+                } catch (Exception ignored) {}
+                msg.put("frame_base64", frameB64);
+                msg.put("action", event.get("action"));
+                double diffPct = 0.0;
+                try {
+                    String dStr = event.get("diffPercent");
+                    if (dStr != null && !dStr.isBlank()) diffPct = Double.parseDouble(dStr);
+                } catch (NumberFormatException ignored) {}
+                msg.put("diff_percent", diffPct);
+                msg.put("mode", event.get("mode"));
+                msg.put("backend", event.get("backend"));
+                msg.put("width", event.get("width"));
+                msg.put("height", event.get("height"));
+                msg.put("ts", event.getTimestamp());
+                webChatServer.broadcast(msg);
+            }
+            case COMPUTER_CONTROL_STATE -> {
+                ObjectNode msg = MAPPER.createObjectNode();
+                msg.put("type", "computer_control_state");
+                boolean tripped = false;
+                boolean paused = false;
+                String modeName = "";
+                try {
+                    ComputerUseKillSwitch ks = VmDesktopSandbox.INSTANCE.getKillSwitch();
+                    tripped = ks.isTripped();
+                    paused = ks.isPaused();
+                    modeName = VmDesktopSandbox.INSTANCE.getComputerUseMode().name();
+                } catch (Exception ignored) {}
+                msg.put("state", event.get("state"));
+                msg.put("tripped", tripped);
+                msg.put("paused", paused);
+                msg.put("mode", modeName);
+                msg.put("reason", event.get("reason"));
+                msg.put("ts", event.getTimestamp());
+                webChatServer.broadcast(msg);
+            }
+            case COMPUTER_ACTION_PROPOSAL -> {
+                ObjectNode msg = MAPPER.createObjectNode();
+                msg.put("type", "computer_action_proposal");
+                msg.put("id", event.get("id"));
+                msg.put("mode", event.get("mode"));
+                msg.put("backend", event.get("backend"));
+                msg.put("action", event.get("action"));
+                msg.put("target", event.get("target"));
+                String target = event.get("target");
+                String summary = event.get("action") + (target != null && !target.isBlank() ? "(" + target + ")" : "");
+                msg.put("summary", summary);
+                msg.put("ts", event.getTimestamp());
+                webChatServer.broadcast(msg);
+            }
+            case COMPUTER_ACTION_APPROVED -> {
+                ObjectNode msg = MAPPER.createObjectNode();
+                msg.put("type", "computer_action_approved");
+                msg.put("id", event.get("id"));
+                msg.put("action", event.get("action"));
+                msg.put("resolution", "approved");
+                msg.put("ts", event.getTimestamp());
+                webChatServer.broadcast(msg);
+            }
+            case COMPUTER_ACTION_REJECTED -> {
+                ObjectNode msg = MAPPER.createObjectNode();
+                msg.put("type", "computer_action_rejected");
+                msg.put("id", event.get("id"));
+                msg.put("action", event.get("action"));
+                msg.put("reason", event.get("reason"));
+                msg.put("resolution", "rejected");
+                msg.put("ts", event.getTimestamp());
                 webChatServer.broadcast(msg);
             }
             default -> {

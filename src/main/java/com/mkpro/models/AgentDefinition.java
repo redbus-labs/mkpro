@@ -18,6 +18,7 @@ public class AgentDefinition implements Serializable {
     private int maxRetries = 1;    // How many times to retry with fallback (default: 1)
     private boolean needsContext = true;  // Whether to inject project context into this agent (default: true)
     private java.util.List<String> routingKeywords;  // Keywords for IntentClassifier fast-routing (optional)
+    private String sandbox; // Optional default sandbox affinity for this agent
 
     public AgentDefinition() {}
 
@@ -60,4 +61,8 @@ public class AgentDefinition implements Serializable {
     @com.fasterxml.jackson.annotation.JsonProperty("routing_keywords")
     public java.util.List<String> getRoutingKeywords() { return routingKeywords; }
     public void setRoutingKeywords(java.util.List<String> routingKeywords) { this.routingKeywords = routingKeywords; }
+
+    @com.fasterxml.jackson.annotation.JsonProperty("sandbox")
+    public String getSandbox() { return sandbox; }
+    public void setSandbox(String sandbox) { this.sandbox = sandbox; }
 }

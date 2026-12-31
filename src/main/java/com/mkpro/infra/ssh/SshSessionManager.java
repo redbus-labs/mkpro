@@ -127,7 +127,6 @@ public class SshSessionManager {
     }
 
     private final Map<String, SshSessionEntry> sessions = new ConcurrentHashMap<>();
-    private final JSch jsch = new JSch();
 
     public SshSessionManager() {
         // Disable strict host key checking by default for automated CLI agents
@@ -204,20 +203,25 @@ public class SshSessionManager {
             }
         }
 
+        // Create an isolated JSch instance per session to prevent cross-host identity bleed
+        // and "Too many authentication failures" when managing multiple SSH sandboxes.
+        JSch sessionJsch = new JSch();
+
         // Configure authentication
-        if (resolvedAuth == AuthType.KEY_FILE && effectiveKeyPath != null && !effectiveKeyPath.isBlank()) {
+        if ((resolvedAuth == AuthType.KEY_FILE || resolvedAuth == AuthType.PRIVATE_KEY)
+                && effectiveKeyPath != null && !effectiveKeyPath.isBlank()) {
             if (effectivePassphrase != null && !effectivePassphrase.isBlank()) {
-                jsch.addIdentity(effectiveKeyPath, effectivePassphrase);
+                sessionJsch.addIdentity(effectiveKeyPath, effectivePassphrase);
             } else {
-                jsch.addIdentity(effectiveKeyPath);
+                sessionJsch.addIdentity(effectiveKeyPath);
             }
         } else if (resolvedAuth == AuthType.KEY_CONTENT && effectiveKeyContent != null && !effectiveKeyContent.isBlank()) {
             byte[] prvkey = effectiveKeyContent.getBytes(StandardCharsets.UTF_8);
             byte[] pass = (effectivePassphrase != null && !effectivePassphrase.isBlank()) ? effectivePassphrase.getBytes(StandardCharsets.UTF_8) : null;
-            jsch.addIdentity("inline-key-" + effectiveAlias, prvkey, null, pass);
+            sessionJsch.addIdentity("inline-key-" + effectiveAlias, prvkey, null, pass);
         }
 
-        Session session = jsch.getSession(cleanUser, cleanHost, effectivePort);
+        Session session = sessionJsch.getSession(cleanUser, cleanHost, effectivePort);
         if (effectivePassword != null && !effectivePassword.isBlank()) {
             session.setPassword(effectivePassword);
         }

@@ -393,9 +393,10 @@ public class BootstrapService {
             }
 
             context.setCentralMemory(new CentralMemory());
-            
-            // Auto-connect to persistent SSH Sandbox environment if configured
-            com.mkpro.infra.ssh.SshSessionManager.getInstance().autoConnect();
+
+            // Initialize Multi-Sandbox Registry & Manager, migrate legacy SSH config if present,
+            // and asynchronously auto-connect profiles with autoConnect=true without blocking startup
+            com.mkpro.infra.sandbox.SandboxManager.getInstance().initialize(context.getCentralMemory());
 
             // Seed default public MCP servers on first run (safe, no data leakage)
             seedDefaultMcpServers(context.getCentralMemory());

@@ -2,6 +2,7 @@ package com.mkpro;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mkpro.core.StoreKeys;
+import com.mkpro.infra.sandbox.SandboxSecretBundle;
 import com.mkpro.infra.ssh.SshSandboxConfig;
 import com.mkpro.models.AgentConfig;
 import com.mkpro.models.AgentStat;
@@ -11,6 +12,7 @@ import com.mkpro.models.Provider;
 import com.mkpro.models.notes.NoteItem;
 import com.mkpro.models.notes.TaskItem;
 import com.mkpro.plugins.FilterConfig;
+import com.mkpro.security.CredentialCipher;
 import com.mkpro.utils.PathUtils;
 import org.mapdb.DB;
 import org.mapdb.DBMaker;
@@ -67,6 +69,7 @@ public class CentralMemory {
     private volatile List<String> openAiServerCache = null;
     private volatile String selectedOpenAiServerCache = null;
     private volatile SshSandboxConfig sshSandboxConfigCache = null;
+    private final ConcurrentHashMap<String, SandboxSecretBundle> sandboxVaultCache = new ConcurrentHashMap<>();
     private volatile boolean configCacheLoaded = false;
 
     private static final int MAX_RETRIES = 3;
@@ -246,6 +249,7 @@ public class CentralMemory {
         openAiServerCache = null;
         selectedOpenAiServerCache = null;
         sshSandboxConfigCache = null;
+        sandboxVaultCache.clear();
         loadCacheFromShared();
     }
 
@@ -1838,6 +1842,101 @@ public class CentralMemory {
     }
 
     // ==========================================================================
+    // ENCRYPTED SANDBOX VAULT — Multi-Sandbox Secrets (AES-GCM via CredentialCipher)
+    // ==========================================================================
+
+    /**
+     * Encrypt and persist a sandbox's secret bundle under {@link StoreKeys#SANDBOX_VAULT}.
+     */
+    public void saveSandboxSecrets(String id, SandboxSecretBundle bundle) {
+        if (id == null || id.isBlank()) {
+            return;
+        }
+        String key = id.trim();
+        if (bundle == null || bundle.isEmpty()) {
+            deleteSandboxSecrets(key);
+            return;
+        }
+        try {
+            Map<String, String> payload = new LinkedHashMap<>();
+            payload.put("password", bundle.password());
+            payload.put("passphrase", bundle.passphrase());
+            payload.put("privateKeyContent", bundle.privateKeyContent());
+            String json = objectMapper.writeValueAsString(payload);
+            String encrypted = CredentialCipher.encrypt(json);
+
+            withSharedDbVoid(db -> {
+                Map<String, String> vault = db.hashMap(StoreKeys.SANDBOX_VAULT, Serializer.STRING, Serializer.STRING).createOrOpen();
+                vault.put(key, encrypted);
+                db.commit();
+            });
+            sandboxVaultCache.put(key, bundle);
+            notifyListeners(StoreKeys.SANDBOX_VAULT + ":" + key, encrypted);
+        } catch (Exception e) {
+            logger.warn("Failed to save sandbox secrets for '{}': {}", key, e.getMessage());
+        }
+    }
+
+    /**
+     * Retrieve and decrypt a sandbox's secret bundle from {@link StoreKeys#SANDBOX_VAULT}.
+     * Returns {@code null} if no secrets are stored for {@code id}.
+     */
+    public SandboxSecretBundle getSandboxSecrets(String id) {
+        if (id == null || id.isBlank()) {
+            return null;
+        }
+        String key = id.trim();
+        SandboxSecretBundle cached = sandboxVaultCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        String encrypted = withSharedDb(db -> {
+            Map<String, String> vault = db.hashMap(StoreKeys.SANDBOX_VAULT, Serializer.STRING, Serializer.STRING).createOrOpen();
+            return vault.get(key);
+        });
+        if (encrypted == null || encrypted.isBlank()) {
+            return null;
+        }
+        try {
+            String json = CredentialCipher.decrypt(encrypted);
+            if (json == null || json.isBlank()) {
+                return null;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> payload = objectMapper.readValue(json, Map.class);
+            String password = payload.get("password") != null ? String.valueOf(payload.get("password")) : "";
+            String passphrase = payload.get("passphrase") != null ? String.valueOf(payload.get("passphrase")) : "";
+            String privateKeyContent = payload.get("privateKeyContent") != null ? String.valueOf(payload.get("privateKeyContent")) : "";
+            SandboxSecretBundle bundle = new SandboxSecretBundle(password, passphrase, privateKeyContent);
+            if (!bundle.isEmpty()) {
+                sandboxVaultCache.put(key, bundle);
+                return bundle;
+            }
+            return null;
+        } catch (Exception e) {
+            logger.warn("Failed to decrypt sandbox secrets for '{}': {}", key, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Delete encrypted secrets for a sandbox from {@link StoreKeys#SANDBOX_VAULT}.
+     */
+    public void deleteSandboxSecrets(String id) {
+        if (id == null || id.isBlank()) {
+            return;
+        }
+        String key = id.trim();
+        withSharedDbVoid(db -> {
+            Map<String, String> vault = db.hashMap(StoreKeys.SANDBOX_VAULT, Serializer.STRING, Serializer.STRING).createOrOpen();
+            vault.remove(key);
+            db.commit();
+        });
+        sandboxVaultCache.remove(key);
+        notifyListeners(StoreKeys.SANDBOX_VAULT + ":" + key, null);
+    }
+
+    // ==========================================================================
     // CACHED PATH — Filter Config (MapDB shared DB)
     // ==========================================================================
 
@@ -1964,6 +2063,15 @@ public class CentralMemory {
                     sshMap.remove("default");
                 }
                 sshSandboxConfigCache = cfg;
+            } else if (key.startsWith(StoreKeys.SANDBOX_VAULT + ":")) {
+                Map<String, String> vault = db.hashMap(StoreKeys.SANDBOX_VAULT, Serializer.STRING, Serializer.STRING).createOrOpen();
+                String sandboxId = key.substring(StoreKeys.SANDBOX_VAULT.length() + 1);
+                if (value instanceof String enc && !enc.isBlank()) {
+                    vault.put(sandboxId, enc);
+                } else {
+                    vault.remove(sandboxId);
+                }
+                sandboxVaultCache.remove(sandboxId);
             } else if (key.equals("filter_config") || key.equals(StoreKeys.FILTER_CONFIG)) {
                 Map<String, FilterConfig> filterMap = db.hashMap("filter_config", Serializer.STRING, Serializer.JAVA).createOrOpen();
                 FilterConfig cfg = (FilterConfig) value;

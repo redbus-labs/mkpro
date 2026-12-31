@@ -8,6 +8,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
+import com.mkpro.infra.sandbox.SandboxManager;
+import com.mkpro.infra.sandbox.SandboxProfile;
+import com.mkpro.infra.sandbox.SandboxRegistry;
+import com.mkpro.infra.sandbox.SandboxSecretBundle;
+import com.mkpro.infra.sandbox.SandboxType;
 import com.mkpro.infra.ssh.AuthType;
 import com.mkpro.infra.ssh.SshSessionManager;
 import io.reactivex.rxjava3.core.Single;
@@ -25,6 +30,67 @@ import java.util.*;
 public class SshTools {
 
     private static final SshSessionManager manager = SshSessionManager.getInstance();
+
+    /**
+     * Resolves the target sandbox/session alias with precedence:
+     * {@code sandbox} &rarr; {@code alias} &rarr; {@code sessionAlias} &rarr; {@link SandboxManager#resolveSandboxId(String)}.
+     */
+    static String resolveSessionAlias(Map<String, Object> args) {
+        if (args != null) {
+            for (String key : new String[]{"sandbox", "alias", "sessionAlias"}) {
+                Object val = args.get(key);
+                if (val != null) {
+                    String s = String.valueOf(val).trim();
+                    if (!s.isEmpty()) {
+                        return s;
+                    }
+                }
+            }
+        }
+        return SandboxManager.getInstance().resolveSandboxId(null);
+    }
+
+    /**
+     * Best-effort sync of a successfully connected SSH session into {@link SandboxRegistry}.
+     */
+    private static void syncConnectedSessionToSandboxRegistry(
+            String alias,
+            String host,
+            int port,
+            String username,
+            AuthType authType,
+            String privateKeyPath,
+            String password,
+            String passphrase,
+            String privateKeyContent
+    ) {
+        try {
+            if (alias == null || alias.isBlank() || host == null || host.isBlank() || username == null || username.isBlank()) {
+                return;
+            }
+            String safeId = SandboxProfile.sanitizeId(alias);
+            if ("local".equalsIgnoreCase(safeId)) {
+                return;
+            }
+            SandboxManager sbMgr = SandboxManager.getInstance();
+            SandboxRegistry registry = sbMgr.getRegistry();
+            SandboxProfile profile = registry.getProfile(safeId)
+                    .filter(p -> p.getType() == SandboxType.SSH_VM)
+                    .orElseGet(() -> new SandboxProfile(safeId, SandboxType.SSH_VM));
+            profile.setHost(host);
+            profile.setPort(port);
+            profile.setUsername(username);
+            profile.setAuthType(authType != null ? authType : AuthType.PASSWORD);
+            if (privateKeyPath != null && !privateKeyPath.isBlank()) {
+                profile.setPrivateKeyPath(privateKeyPath);
+            }
+            SandboxSecretBundle secrets = new SandboxSecretBundle(password, passphrase, privateKeyContent);
+            registry.upsertProfile(profile, secrets.isEmpty() ? null : secrets);
+            sbMgr.evictRuntime(safeId);
+        } catch (Exception ignored) {
+            // Best-effort sync; never break an already-established SSH connection
+        }
+    }
 
     /**
      * Tool to connect to a remote host.
@@ -52,8 +118,9 @@ public class SshTools {
                             .put("privateKeyContent", Schema.builder().type("STRING").description("Raw PEM/OpenSSH private key content string.").build())
                             .put("passphrase", Schema.builder().type("STRING").description("Passphrase for encrypted private key (if any).").build())
                             .put("authType", Schema.builder().type("STRING").description("Auth type: 'PASSWORD', 'KEY_FILE', 'KEY_CONTENT' (default auto-detected).").build())
-                            .put("alias", Schema.builder().type("STRING").description("Session alias/identifier (optional, default: 'default').").build())
-                            .put("sessionAlias", Schema.builder().type("STRING").description("Session alias/identifier (optional, default: 'default').").build())
+                            .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID / session alias (optional; defaults to active sandbox).").build())
+                            .put("alias", Schema.builder().type("STRING").description("Session alias/identifier (optional; defaults to active sandbox).").build())
+                            .put("sessionAlias", Schema.builder().type("STRING").description("Session alias/identifier (optional; defaults to active sandbox).").build())
                             .build())
                         .required(ImmutableList.of("host", "username"))
                         .build())
@@ -80,13 +147,7 @@ public class SshTools {
                     String privateKeyContent = (String) args.get("privateKeyContent");
                     String passphrase = (String) args.get("passphrase");
                     String authTypeStr = (String) args.get("authType");
-                    String sessionAlias = (String) args.get("sessionAlias");
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = (String) args.get("alias");
-                    }
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = "default";
-                    }
+                    String sessionAlias = resolveSessionAlias(args);
 
                     AuthType authType;
                     if (authTypeStr != null && !authTypeStr.isBlank()) {
@@ -105,6 +166,10 @@ public class SshTools {
                     try {
                         var entry = manager.connect(host, port, username, password, privateKeyPath, 
                             privateKeyContent, passphrase, authType, sessionAlias);
+                        syncConnectedSessionToSandboxRegistry(
+                                entry.getAlias(), host, port, username, authType,
+                                privateKeyPath, password, passphrase, privateKeyContent
+                        );
                         
                         String result = String.format("Connected successfully to %s@%s:%d (sessionAlias='%s')",
                             entry.getUsername(), entry.getHost(), entry.getPort(), entry.getAlias());
@@ -140,8 +205,9 @@ public class SshTools {
                         .type("OBJECT")
                         .properties(ImmutableMap.<String, Schema>builder()
                             .put("command", Schema.builder().type("STRING").description("The shell/bash command to run on remote Ubuntu host, sandbox, or server.").build())
-                            .put("alias", Schema.builder().type("STRING").description("Session alias/identifier (optional, default: 'default').").build())
-                            .put("sessionAlias", Schema.builder().type("STRING").description("Session alias/identifier (optional, default: 'default').").build())
+                            .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID / session alias (optional; defaults to active sandbox).").build())
+                            .put("alias", Schema.builder().type("STRING").description("Session alias/identifier (optional; defaults to active sandbox).").build())
+                            .put("sessionAlias", Schema.builder().type("STRING").description("Session alias/identifier (optional; defaults to active sandbox).").build())
                             .put("timeoutSeconds", Schema.builder().type("INTEGER").description("Execution timeout in seconds (default: 30).").build())
                             .build())
                         .required(ImmutableList.of("command"))
@@ -153,13 +219,7 @@ public class SshTools {
             public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
                 return Single.fromCallable(() -> {
                     String command = (String) args.get("command");
-                    String sessionAlias = (String) args.get("sessionAlias");
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = (String) args.get("alias");
-                    }
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = "default";
-                    }
+                    String sessionAlias = resolveSessionAlias(args);
 
                     int timeoutSeconds = 30;
                     if (args.get("timeoutSeconds") instanceof Number) {
@@ -218,8 +278,9 @@ public class SshTools {
                             .put("action", Schema.builder().type("STRING").description("Action: 'upload' (local->remote) or 'download' (remote->local).").build())
                             .put("localPath", Schema.builder().type("STRING").description("Path on the local file system.").build())
                             .put("remotePath", Schema.builder().type("STRING").description("Path on the remote Ubuntu server or sandbox.").build())
-                            .put("alias", Schema.builder().type("STRING").description("Session alias/identifier (optional, default: 'default').").build())
-                            .put("sessionAlias", Schema.builder().type("STRING").description("Session alias/identifier (optional, default: 'default').").build())
+                            .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID / session alias (optional; defaults to active sandbox).").build())
+                            .put("alias", Schema.builder().type("STRING").description("Session alias/identifier (optional; defaults to active sandbox).").build())
+                            .put("sessionAlias", Schema.builder().type("STRING").description("Session alias/identifier (optional; defaults to active sandbox).").build())
                             .build())
                         .required(ImmutableList.of("action", "localPath", "remotePath"))
                         .build())
@@ -232,13 +293,7 @@ public class SshTools {
                     String action = ((String) args.get("action")).trim().toLowerCase();
                     String localPath = (String) args.get("localPath");
                     String remotePath = (String) args.get("remotePath");
-                    String sessionAlias = (String) args.get("sessionAlias");
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = (String) args.get("alias");
-                    }
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = "default";
-                    }
+                    String sessionAlias = resolveSessionAlias(args);
 
                     System.out.println(ANSI_BLUE + "[SSH SFTP:" + sessionAlias + "] " + action.toUpperCase() + 
                         ": " + localPath + " <-> " + remotePath + ANSI_RESET);
@@ -280,8 +335,9 @@ public class SshTools {
                     .parameters(Schema.builder()
                         .type("OBJECT")
                         .properties(ImmutableMap.of(
-                            "alias", Schema.builder().type("STRING").description("Session alias to disconnect (optional, default: 'default').").build(),
-                            "sessionAlias", Schema.builder().type("STRING").description("Session alias to disconnect (optional, default: 'default').").build()
+                            "sandbox", Schema.builder().type("STRING").description("Target sandbox ID to disconnect (optional; defaults to active sandbox).").build(),
+                            "alias", Schema.builder().type("STRING").description("Session alias to disconnect (optional; defaults to active sandbox).").build(),
+                            "sessionAlias", Schema.builder().type("STRING").description("Session alias to disconnect (optional; defaults to active sandbox).").build()
                         ))
                         .build())
                     .build());
@@ -290,13 +346,7 @@ public class SshTools {
             @Override
             public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
                 return Single.fromCallable(() -> {
-                    String sessionAlias = (String) args.get("sessionAlias");
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = (String) args.get("alias");
-                    }
-                    if (sessionAlias == null || sessionAlias.isBlank()) {
-                        sessionAlias = "default";
-                    }
+                    String sessionAlias = resolveSessionAlias(args);
 
                     boolean disconnected = manager.disconnect(sessionAlias);
                     String result = disconnected 

@@ -250,6 +250,7 @@ Powered by the Google ADK `SmartEventFilterPlugin`, `mkpro` maintains optimal co
 ## 📦 Persistent Remote Sandbox & SSH Infrastructure (`UbuntuOps`)
 
 `mkpro` features robust remote infrastructure management through the dedicated `UbuntuOps` specialist agent:
+- **Multi-Sandbox Fleet Management**: Manage multiple `SSH_VM`, `DOCKER`, and `LOCAL` sandboxes simultaneously with isolated per-sandbox runtimes (`DesktopBackend`, `DesktopSessionState`, `ReentrantLock`), per-session `JSch` isolation, `<configDir>/sandboxes.yaml` + AES-GCM `sandbox_vault`, `/sandbox` CLI, `SandboxTools` + parallel agent sandbox affinity (`ask_parallel_agents`), `/api/sandboxes/*` REST API, and Web UI Fleet Manager / Quick-Exec / Live Viewport switcher — see **[Multi-Sandbox Fleet Management Guide](docs/MULTI_SANDBOX.md)**.
 - **Persistent `SshSessionManager`**: Manages persistent SSH sessions with automatic keep-alive, session aliasing, and multiplexing.
 - **Web UI `📦 Sandbox` Credentials Modal**: Secure credential configuration supporting Password authentication, SSH Key Files, and Inline Private Keys.
 - **AES-GCM Encryption in MapDB**: All sensitive credentials are encrypted using AES-GCM and securely stored in CentralMemory MapDB.
@@ -399,6 +400,7 @@ On first launch, select your execution runner (InMemory, MapDB, or Postgres). Us
 
 ## 📚 Additional Documentation
 
+- **[Multi-Sandbox Fleet Management](docs/MULTI_SANDBOX.md)** — Managing multiple `SSH_VM`, `DOCKER`, and `LOCAL` sandboxes concurrently, `<configDir>/sandboxes.yaml` + AES-GCM `sandbox_vault`, `/sandbox` CLI & `/ssh`/`/exec`/`/computer` integration, `SandboxTools` & `ask_parallel_agents` sandbox affinity, `/api/sandboxes/*` REST API, and Web UI Fleet Manager & Live Viewport switcher.
 - **[vLLM / OpenAI & Anthropic API Gateway](docs/API_GATEWAY.md)** — Dual-protocol OpenAI/vLLM (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/health`, `/tokenize`) & Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) gateway, Autonomous vs. Hybrid Pass-Through modes, virtual models & fast-path routing, client recipes (Codex CLI, Claude Code, SDKs, Cursor, Cline, Open WebUI), and approval policies.
 - **[VM-First Computer Use & Set-of-Mark Browser Use](docs/COMPUTER_AND_BROWSER_USE.md)** — Remote `DISPLAY=:99` virtual desktop architecture, zero-sudo `~/.local/mkpro_gui` provisioning, `ScreenGridAnnotator` (`0..1000` grid + SoM `[1..N]`), agent tool suites, `/computer` CLI, `🖥️ VM Screen` UI, and `/api/computer/*` endpoints.
 - **[Agent Architecture & Developer Guide](AGENTS.md)** — Overview of the multi-agent architecture, build commands, package structure, v4.9.0 capabilities, and operational rules.

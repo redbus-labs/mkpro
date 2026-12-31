@@ -8,6 +8,7 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
 import com.mkpro.infra.computer.VmDesktopSandbox;
 import com.mkpro.infra.computer.macro.MacroRecorderReplayer;
+import com.mkpro.infra.sandbox.SandboxManager;
 import io.reactivex.rxjava3.core.Single;
 
 import java.util.*;
@@ -90,11 +91,19 @@ public class ComputerUseTools {
     }
 
     private static String getAliasArg(Map<String, Object> args) {
-        String alias = getStringArg(args, "alias", null);
-        if (alias == null) {
-            alias = getStringArg(args, "sessionAlias", null);
+        String sandboxArg = getStringArg(args, "sandbox", null);
+        if (sandboxArg != null) {
+            return sandboxArg;
         }
-        return alias != null ? alias : "default";
+        String alias = getStringArg(args, "alias", null);
+        if (alias != null) {
+            return alias;
+        }
+        String sessionAlias = getStringArg(args, "sessionAlias", null);
+        if (sessionAlias != null) {
+            return sessionAlias;
+        }
+        return SandboxManager.getInstance().resolveSandboxId(null);
     }
 
     private static String parseButtonArg(Map<String, Object> args) {
@@ -149,7 +158,8 @@ public class ComputerUseTools {
                         .parameters(Schema.builder()
                                 .type("OBJECT")
                                 .properties(ImmutableMap.<String, Schema>builder()
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .put("backend", Schema.builder().type("STRING").description("Optional backend: 'ssh' (default) or 'docker'.").build())
                                         .put("image", Schema.builder().type("STRING").description("Optional Docker image when backend='docker'.").build())
                                         .put("container", Schema.builder().type("STRING").description("Optional Docker container name when backend='docker'.").build())
@@ -187,7 +197,8 @@ public class ComputerUseTools {
                         .parameters(Schema.builder()
                                 .type("OBJECT")
                                 .properties(ImmutableMap.<String, Schema>builder()
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .put("show_grid", Schema.builder().type("BOOLEAN").description("Whether to draw the 0..1000 coordinate grid overlay (default: true).").build())
                                         .put("crop", Schema.builder().type("STRING").description("Optional normalized crop box 'x1,y1,x2,y2' in [0..1000] to zoom into a region.").build())
                                         .build())
@@ -226,7 +237,8 @@ public class ComputerUseTools {
                                         .put("click_count", Schema.builder().type("INTEGER").description("Number of clicks: 1 (default), 2 (double), or 3 (triple).").build())
                                         .put("double_click", Schema.builder().type("BOOLEAN").description("Legacy alias for click_count=2 (default: false).").build())
                                         .put("modifiers", Schema.builder().type("STRING").description("Optional comma-separated modifier keys to hold during click (e.g., 'ctrl,shift', 'alt').").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .build())
                         .build());
@@ -269,7 +281,8 @@ public class ComputerUseTools {
                                         .put("drag", Schema.builder().type("BOOLEAN").description("Legacy alias for action='drag'.").build())
                                         .put("button", Schema.builder().type("STRING").description("Mouse button for drag/mouse_down/mouse_up: 'left' (default), 'middle', 'right'.").build())
                                         .put("steps", Schema.builder().type("INTEGER").description("Number of smooth interpolation steps for drag (default: 10).").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .required(ImmutableList.of("to_x", "to_y"))
                                 .build())
@@ -309,7 +322,8 @@ public class ComputerUseTools {
                                         .put("text", Schema.builder().type("STRING").description("The text string to type.").build())
                                         .put("press_enter", Schema.builder().type("BOOLEAN").description("Whether to press Return/Enter after typing (default: false).").build())
                                         .put("secret", Schema.builder().type("BOOLEAN").description("If true, redacts typed text from logs, overlays, and audit trails (default: false).").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .required(ImmutableList.of("text"))
                                 .build())
@@ -342,7 +356,8 @@ public class ComputerUseTools {
                                 .type("OBJECT")
                                 .properties(ImmutableMap.of(
                                         "key", Schema.builder().type("STRING").description("Key or combo such as 'Return', 'Escape', 'Tab', 'ctrl+l', 'ctrl+shift+i'.").build(),
-                                        "alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build()
+                                        "sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build(),
+                                        "alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build()
                                 ))
                                 .required(ImmutableList.of("key"))
                                 .build())
@@ -378,7 +393,8 @@ public class ComputerUseTools {
                                         .put("dy", Schema.builder().type("INTEGER").description("Vertical scroll clicks (negative=up, positive=down).").build())
                                         .put("direction", Schema.builder().type("STRING").description("Legacy scroll direction: 'down' (default), 'up', 'left', 'right'.").build())
                                         .put("clicks", Schema.builder().type("INTEGER").description("Legacy number of scroll wheel clicks (default: 4).").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .build())
                         .build());
@@ -416,7 +432,8 @@ public class ComputerUseTools {
                                 .type("OBJECT")
                                 .properties(ImmutableMap.of(
                                         "command", Schema.builder().type("STRING").description("Application command to launch (e.g., 'notepad', 'calc', 'chromium-browser --no-sandbox https://example.com').").build(),
-                                        "alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build()
+                                        "sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build(),
+                                        "alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build()
                                 ))
                                 .required(ImmutableList.of("command"))
                                 .build())
@@ -449,7 +466,8 @@ public class ComputerUseTools {
                                         .put("mode", Schema.builder().type("STRING").description("Wait mode: 'change' (default), 'stable', or 'sleep'.").build())
                                         .put("timeout_ms", Schema.builder().type("INTEGER").description("Maximum wait duration in milliseconds (default: 5000, max: 30000).").build())
                                         .put("threshold_percent", Schema.builder().type("NUMBER").description("Pixel diff percentage threshold (default: 0.5).").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .build())
                         .build());
@@ -482,7 +500,8 @@ public class ComputerUseTools {
                                 .properties(ImmutableMap.<String, Schema>builder()
                                         .put("action", Schema.builder().type("STRING").description("Window action: 'list', 'focus', 'minimize', 'maximize', or 'restore'.").build())
                                         .put("query", Schema.builder().type("STRING").description("Window title substring to match (required for focus/minimize/maximize/restore).").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .required(ImmutableList.of("action"))
                                 .build())
@@ -513,7 +532,8 @@ public class ComputerUseTools {
                         .parameters(Schema.builder()
                                 .type("OBJECT")
                                 .properties(ImmutableMap.of(
-                                        "alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build()
+                                        "sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build(),
+                                        "alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build()
                                 ))
                                 .build())
                         .build());
@@ -543,7 +563,8 @@ public class ComputerUseTools {
                                         .put("name", Schema.builder().type("STRING").description("Macro name (required for record_start and replay).").build())
                                         .put("description", Schema.builder().type("STRING").description("Optional description for record_start.").build())
                                         .put("variables_json", Schema.builder().type("STRING").description("Optional JSON object of {{var}} key-value substitutions for replay (e.g., '{\"user\":\"alice\"}').").build())
-                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (default: 'default').").build())
+                                        .put("sandbox", Schema.builder().type("STRING").description("Target sandbox ID (optional; defaults to active sandbox).").build())
+                                        .put("alias", Schema.builder().type("STRING").description("SSH session alias (optional; defaults to active sandbox).").build())
                                         .build())
                                 .required(ImmutableList.of("action"))
                                 .build())

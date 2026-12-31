@@ -12,6 +12,11 @@ import com.mkpro.infra.computer.backend.LocalDesktopBackend;
 import com.mkpro.infra.computer.backend.SshX11Backend;
 import com.mkpro.infra.computer.backend.X11CommandBuilder;
 import com.mkpro.infra.computer.macro.MacroRecorderReplayer;
+import com.mkpro.infra.sandbox.DesktopSessionState;
+import com.mkpro.infra.sandbox.SandboxManager;
+import com.mkpro.infra.sandbox.SandboxProfile;
+import com.mkpro.infra.sandbox.SandboxRuntime;
+import com.mkpro.infra.sandbox.SandboxType;
 import com.mkpro.infra.ssh.SshSessionManager;
 import com.mkpro.utils.PathUtils;
 
@@ -61,18 +66,37 @@ public class VmDesktopSandbox {
     private volatile String activeBackendKey = "ssh"; // "ssh", "docker", "local"
     private volatile String mode = "vm"; // Backward-compatible label: "vm", "docker", "local", "local_supervised", "local_autonomous"
     private volatile String display = DEFAULT_DISPLAY;
-    private volatile int screenWidth = DEFAULT_WIDTH;
-    private volatile int screenHeight = DEFAULT_HEIGHT;
-    private volatile String lastScreenshotPath = "";
-    private volatile String lastFrameBase64 = "";
-    private volatile String lastAction = "idle";
-    private volatile long lastUpdatedEpochMs = 0L;
-    private volatile double lastDiffPercent = 0.0;
-    private volatile BufferedImage lastRawImage = null;
-
-    private final Map<Integer, UiElementNode> lastDesktopUiElements = new ConcurrentHashMap<>();
 
     private VmDesktopSandbox() {}
+
+    // =========================================================================
+    // Sandbox Runtime & Isolation Helpers
+    // =========================================================================
+
+    private String resolveTargetSandboxId(String alias) {
+        if (alias != null && !alias.isBlank()) {
+            return alias.trim();
+        }
+        String resolved = SandboxManager.getInstance().resolveSandboxId(null);
+        if ("default".equals(resolved)
+                && !"local".equals(activeBackendKey)
+                && !"docker".equals(activeBackendKey)
+                && !SshSessionManager.getInstance().hasActiveSession("default")) {
+            Optional<SandboxProfile> defProf = SandboxManager.getInstance().getRegistry().getProfile("default");
+            if (defProf.isEmpty() || defProf.get().getType() == SandboxType.SSH_VM) {
+                for (SshSessionManager.SessionInfo info : SshSessionManager.getInstance().listSessions()) {
+                    if (info.isConnected()) {
+                        return info.getAlias();
+                    }
+                }
+            }
+        }
+        return resolved;
+    }
+
+    private SandboxRuntime runtimeFor(String alias) {
+        return SandboxManager.getInstance().getOrCreateRuntime(resolveTargetSandboxId(alias));
+    }
 
     // =========================================================================
     // Mode, Backend & Component Accessors
@@ -109,7 +133,11 @@ public class VmDesktopSandbox {
     }
 
     public Map<Integer, UiElementNode> getLastDesktopUiElements() {
-        return Collections.unmodifiableMap(lastDesktopUiElements);
+        return runtimeFor(null).getState().getLastDesktopUiElements();
+    }
+
+    public Map<Integer, UiElementNode> getLastDesktopUiElements(String sandboxId) {
+        return runtimeFor(sandboxId).getState().getLastDesktopUiElements();
     }
 
     public String getMode() {
@@ -195,22 +223,25 @@ public class VmDesktopSandbox {
             this.display = clean;
             this.sshBackend.setDisplay(clean);
             this.dockerBackend.setDisplay(clean);
+            runtimeFor(null).getState().setDisplay(clean);
         }
     }
 
-    public int getScreenWidth() { return screenWidth; }
-    public int getScreenHeight() { return screenHeight; }
-    public String getLastScreenshotPath() { return lastScreenshotPath; }
-    public String getLastFrameBase64() { return lastFrameBase64; }
-    public String getLastAction() { return lastAction; }
-    public long getLastUpdatedEpochMs() { return lastUpdatedEpochMs; }
-    public double getLastDiffPercent() { return lastDiffPercent; }
+    public int getScreenWidth() { return runtimeFor(null).getState().getScreenWidth(); }
+    public int getScreenHeight() { return runtimeFor(null).getState().getScreenHeight(); }
+    public String getLastScreenshotPath() { return runtimeFor(null).getState().getLastScreenshotPath(); }
+    public String getLastFrameBase64() { return runtimeFor(null).getState().getLastFrameBase64(); }
+    public String getLastFrameBase64(String sandboxId) { return runtimeFor(sandboxId).getState().getLastFrameBase64(); }
+    public String getLastAction() { return runtimeFor(null).getState().getLastAction(); }
+    public long getLastUpdatedEpochMs() { return runtimeFor(null).getState().getLastUpdatedEpochMs(); }
+    public double getLastDiffPercent() { return runtimeFor(null).getState().getLastDiffPercent(); }
 
-    public synchronized void setLastFrame(String base64, String screenshotPath, String action) {
-        if (base64 != null) this.lastFrameBase64 = base64;
-        if (screenshotPath != null) this.lastScreenshotPath = screenshotPath;
-        if (action != null) this.lastAction = action;
-        this.lastUpdatedEpochMs = System.currentTimeMillis();
+    public void setLastFrame(String base64, String screenshotPath, String action) {
+        setLastFrame(null, base64, screenshotPath, action);
+    }
+
+    public void setLastFrame(String sandboxId, String base64, String screenshotPath, String action) {
+        runtimeFor(sandboxId).getState().updateFrame(base64, screenshotPath, action);
     }
 
     // =========================================================================
@@ -253,42 +284,51 @@ public class VmDesktopSandbox {
     // Backend Resolution (STRICT: NO silent local fallback in VM_ONLY!)
     // =========================================================================
 
-    private DesktopBackend resolveBackend(String alias) {
+    private DesktopBackend resolveBackend(SandboxRuntime runtime) {
         ComputerUseMode effMode = getComputerUseMode();
-        if (effMode.isLocal() || "local".equals(activeBackendKey)) {
+        SandboxType profileType = runtime.getProfile().getType();
+
+        if (effMode.isLocal() || "local".equals(activeBackendKey) || profileType == SandboxType.LOCAL) {
             if (!effMode.isLocal()) {
                 throw new IllegalStateException(
                         "VM_ONLY mode prohibits local desktop control. Explicitly switch to /computer mode local_supervised or local_autonomous."
                 );
             }
-            if (!localBackend.isAvailable()) {
+            DesktopBackend local = runtime.getBackend() instanceof LocalDesktopBackend
+                    ? runtime.getBackend() : localBackend;
+            if (!local.isAvailable()) {
                 throw new IllegalStateException("Local desktop environment is headless.");
             }
-            return localBackend;
+            return local;
         }
 
-        if ("docker".equals(activeBackendKey)) {
-            if (!dockerBackend.isAvailable()) {
+        if ("docker".equals(activeBackendKey) || profileType == SandboxType.DOCKER) {
+            DockerDesktopBackend docker = runtime.getBackend() instanceof DockerDesktopBackend ddb
+                    ? ddb : dockerBackend;
+            if (!docker.isAvailable()) {
                 throw new IllegalStateException(
-                        "Docker desktop container '" + dockerBackend.getContainerName() +
+                        "Docker desktop container '" + docker.getContainerName() +
                         "' is not running. Initialize via /computer init docker, switch to SSH VM (/computer mode vm), or opt into /computer mode local_supervised."
                 );
             }
-            return dockerBackend;
+            return docker;
         }
 
         // Default: SSH X11 VM backend — NEVER silently fall back to local!
-        String resolved = sshBackend.resolveAlias(alias);
-        sshBackend.setAlias(resolved);
-        sshBackend.setDisplay(this.display);
-        if (!sshBackend.isAvailable(resolved)) {
+        String resolved = runtime.getSandboxId();
+        SshX11Backend ssh = runtime.getBackend() instanceof SshX11Backend sxb
+                ? sxb : sshBackend;
+        ssh.setAlias(resolved);
+        String disp = runtime.getState().getDisplay();
+        ssh.setDisplay(disp != null && !disp.isBlank() ? disp : this.display);
+        if (!ssh.isAvailable(resolved)) {
             throw new IllegalStateException(
                     "VM_ONLY mode: No active SSH session for alias '" + resolved +
                     "'. Silent fallback to local desktop is disabled for safety. " +
                     "Connect SSH (/ssh connect), switch to Docker (/computer mode docker), or explicitly opt into local mode (/computer mode local_supervised)."
             );
         }
-        return sshBackend;
+        return ssh;
     }
 
     /**
@@ -366,16 +406,22 @@ public class VmDesktopSandbox {
     // =========================================================================
 
     public Map<String, Object> initVmDesktop(String alias) {
-        String resolved = sshBackend.resolveAlias(alias);
-        sshBackend.setAlias(resolved);
-        sshBackend.setDisplay(this.display);
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        runtime.getLock().lock();
         try {
-            SshSessionManager.CommandResult res = sshBackend.initVmDesktop(resolved);
+            SshX11Backend ssh = runtime.getBackend() instanceof SshX11Backend sxb ? sxb : sshBackend;
+            ssh.setAlias(resolved);
+            String disp = runtime.getState().getDisplay();
+            ssh.setDisplay(disp != null && !disp.isBlank() ? disp : this.display);
+
+            SshSessionManager.CommandResult res = ssh.initVmDesktop(resolved);
             this.computerUseMode = ComputerUseMode.VM_ONLY;
             this.activeBackendKey = "ssh";
             this.mode = "vm";
-            this.lastAction = "init_vm_desktop(" + this.display + ")";
-            this.lastUpdatedEpochMs = System.currentTimeMillis();
+            runtime.getState().setMode(ComputerUseMode.VM_ONLY);
+            runtime.getState().setLastAction("init_vm_desktop(" + ssh.getDisplay() + ")");
+            runtime.getState().setLastUpdatedEpochMs(System.currentTimeMillis());
 
             Map<String, Object> out = getStatus(resolved);
             out.put("status", "ok");
@@ -384,38 +430,60 @@ public class VmDesktopSandbox {
             return out;
         } catch (Exception e) {
             return errorMap("Failed to initialize VM desktop: " + e.getMessage());
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
     public Map<String, Object> initDockerDesktop(String image, String containerName) {
-        dockerBackend.setDisplay(this.display);
-        Map<String, Object> res = dockerBackend.initDockerDesktop(image, containerName);
-        if ("ok".equals(res.get("status"))) {
-            this.computerUseMode = ComputerUseMode.VM_ONLY;
-            this.activeBackendKey = "docker";
-            this.mode = "docker";
-            this.lastAction = "init_docker_desktop(" + dockerBackend.getContainerName() + ")";
-            this.lastUpdatedEpochMs = System.currentTimeMillis();
+        SandboxRuntime runtime = runtimeFor(null);
+        runtime.getLock().lock();
+        try {
+            DockerDesktopBackend docker = runtime.getBackend() instanceof DockerDesktopBackend ddb
+                    ? ddb : dockerBackend;
+            docker.setDisplay(this.display);
+            Map<String, Object> res = docker.initDockerDesktop(image, containerName);
+            if ("ok".equals(res.get("status"))) {
+                this.computerUseMode = ComputerUseMode.VM_ONLY;
+                this.activeBackendKey = "docker";
+                this.mode = "docker";
+                runtime.getState().setMode(ComputerUseMode.VM_ONLY);
+                runtime.getState().setLastAction("init_docker_desktop(" + docker.getContainerName() + ")");
+                runtime.getState().setLastUpdatedEpochMs(System.currentTimeMillis());
+            }
+            return res;
+        } finally {
+            runtime.getLock().unlock();
         }
-        return res;
     }
 
     public Map<String, Object> getStatus(String alias) {
-        String resolved = sshBackend.resolveAlias(alias);
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+        SandboxType profileType = runtime.getProfile().getType();
+
         boolean sshConnected = SshSessionManager.getInstance().hasActiveSession(resolved);
-        boolean xvfbRunning = sshConnected && sshBackend.isXvfbRunning(resolved);
-        boolean dockerRunning = "docker".equals(activeBackendKey) && dockerBackend.isAvailable();
+        SshX11Backend ssh = runtime.getBackend() instanceof SshX11Backend sxb ? sxb : sshBackend;
+        boolean xvfbRunning = sshConnected && ssh.isXvfbRunning(resolved);
+        DockerDesktopBackend docker = runtime.getBackend() instanceof DockerDesktopBackend ddb ? ddb : dockerBackend;
+        boolean dockerRunning = ("docker".equals(activeBackendKey) || profileType == SandboxType.DOCKER) && docker.isAvailable();
 
         ComputerUseMode effMode = getComputerUseMode();
-        int width = screenWidth;
-        int height = screenHeight;
+        int width = state.getScreenWidth();
+        int height = state.getScreenHeight();
         if (effMode.isLocal() && localBackend.isAvailable()) {
             Dimension d = localBackend.getScreenSize();
             width = d.width;
             height = d.height;
         }
 
-        boolean connected = switch (activeBackendKey) {
+        String effectiveBackendKey = ("docker".equals(activeBackendKey) || profileType == SandboxType.DOCKER)
+                ? "docker"
+                : ((effMode.isLocal() || "local".equals(activeBackendKey) || profileType == SandboxType.LOCAL)
+                        ? "local" : "ssh");
+
+        boolean connected = switch (effectiveBackendKey) {
             case "docker" -> dockerRunning;
             case "local" -> effMode.isLocal() && localBackend.isAvailable();
             default -> sshConnected;
@@ -425,11 +493,13 @@ public class VmDesktopSandbox {
         status.put("connected", connected);
         status.put("sshConnected", sshConnected);
         status.put("dockerRunning", dockerRunning);
+        status.put("sandbox_id", resolved);
+        status.put("active_sandbox", SandboxManager.getInstance().getActiveSandboxId());
         status.put("alias", resolved);
         status.put("mode", mode);
         status.put("computerUseMode", effMode.name());
-        status.put("backend", activeBackendKey);
-        status.put("display", display);
+        status.put("backend", effectiveBackendKey);
+        status.put("display", state.getDisplay());
         status.put("width", width);
         status.put("height", height);
         status.put("xvfbRunning", xvfbRunning);
@@ -438,11 +508,11 @@ public class VmDesktopSandbox {
         status.put("paused", killSwitch.isPaused());
         status.put("recordingMacro", MacroRecorderReplayer.getInstance().isRecording());
         status.put("activeMacroName", MacroRecorderReplayer.getInstance().getActiveMacroName());
-        status.put("lastScreenshotPath", lastScreenshotPath);
-        status.put("lastAction", lastAction);
-        status.put("lastDiffPercent", Math.round(lastDiffPercent * 100.0) / 100.0);
-        status.put("lastUpdatedEpochMs", lastUpdatedEpochMs);
-        status.put("hasFrame", lastFrameBase64 != null && !lastFrameBase64.isEmpty());
+        status.put("lastScreenshotPath", state.getLastScreenshotPath());
+        status.put("lastAction", state.getLastAction());
+        status.put("lastDiffPercent", Math.round(state.getLastDiffPercent() * 100.0) / 100.0);
+        status.put("lastUpdatedEpochMs", state.getLastUpdatedEpochMs());
+        status.put("hasFrame", !state.getLastFrameBase64().isEmpty());
         return status;
     }
 
@@ -468,66 +538,74 @@ public class VmDesktopSandbox {
             boolean showGrid,
             String cropSpec
     ) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
-
-        // Screenshot is read-only (allowed in READ_ONLY turns!)
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, false, "screenshot", resolved, null);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
-
-        try {
-            BufferedImage rawImage = backend.captureRawScreen();
-            if (rawImage == null) {
-                return errorMap("Failed to decode captured screenshot image.");
-            }
-
-            // Compute diff against previous raw frame
-            ScreenDiffResult diff = ScreenGridAnnotator.computeDiffPercent(this.lastRawImage, rawImage);
-            this.lastRawImage = rawImage;
-            this.lastDiffPercent = diff.diffPercent();
-            this.screenWidth = rawImage.getWidth();
-            this.screenHeight = rawImage.getHeight();
-
-            // Redact sensitive windows BEFORE annotating, encoding, or sending to LLMs
-            BufferedImage safeImage = rawImage;
+            DesktopBackend backend;
             try {
-                List<WindowInfo> windows = backend.listWindows();
-                safeImage = ScreenRedactor.redactSensitiveWindows(rawImage, windows);
-            } catch (Exception ignored) {
-                // Window listing is best-effort for redaction
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
             }
 
-            BufferedImage annotated = ScreenGridAnnotator.annotateWithGridAndCrosshair(
-                    safeImage, markNormX, markNormY, actionLabel, showGrid
-            );
+            // Screenshot is read-only (allowed in READ_ONLY turns!)
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, false, "screenshot", resolved, null);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
 
-            // Optional normalized crop ("x1,y1,x2,y2" in 0..1000)
-            if (cropSpec != null && !cropSpec.isBlank()) {
-                int[] bounds = parseCropSpec(cropSpec);
-                if (bounds != null) {
-                    annotated = ScreenGridAnnotator.cropNormalized(annotated, bounds[0], bounds[1], bounds[2], bounds[3]);
+            try {
+                BufferedImage rawImage = backend.captureRawScreen();
+                if (rawImage == null) {
+                    return errorMap("Failed to decode captured screenshot image.");
                 }
-            }
 
-            return persistAndPublishFrame(
-                    resolved, backend, annotated, actionLabel,
-                    markNormX, markNormY, diff
-            );
-        } catch (Exception e) {
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "screenshot", resolved, true, "error", e.getMessage());
-            return errorMap("Screenshot capture failed: " + e.getMessage());
+                // Compute diff against previous raw frame for THIS sandbox
+                ScreenDiffResult diff = ScreenGridAnnotator.computeDiffPercent(state.getLastRawImage(), rawImage);
+                state.setLastRawImage(rawImage);
+                state.setLastDiffPercent(diff.diffPercent());
+                state.setScreenWidth(rawImage.getWidth());
+                state.setScreenHeight(rawImage.getHeight());
+
+                // Redact sensitive windows BEFORE annotating, encoding, or sending to LLMs
+                BufferedImage safeImage = rawImage;
+                try {
+                    List<WindowInfo> windows = backend.listWindows();
+                    safeImage = ScreenRedactor.redactSensitiveWindows(rawImage, windows);
+                } catch (Exception ignored) {
+                    // Window listing is best-effort for redaction
+                }
+
+                BufferedImage annotated = ScreenGridAnnotator.annotateWithGridAndCrosshair(
+                        safeImage, markNormX, markNormY, actionLabel, showGrid
+                );
+
+                // Optional normalized crop ("x1,y1,x2,y2" in 0..1000)
+                if (cropSpec != null && !cropSpec.isBlank()) {
+                    int[] bounds = parseCropSpec(cropSpec);
+                    if (bounds != null) {
+                        annotated = ScreenGridAnnotator.cropNormalized(annotated, bounds[0], bounds[1], bounds[2], bounds[3]);
+                    }
+                }
+
+                return persistAndPublishFrame(
+                        runtime, backend, annotated, actionLabel,
+                        markNormX, markNormY, diff
+                );
+            } catch (Exception e) {
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "screenshot", resolved, true, "error", e.getMessage());
+                return errorMap("Screenshot capture failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
     private Map<String, Object> persistAndPublishFrame(
-            String resolvedAlias,
+            SandboxRuntime runtime,
             DesktopBackend backend,
             BufferedImage annotated,
             String actionLabel,
@@ -535,6 +613,9 @@ public class VmDesktopSandbox {
             Integer markNormY,
             ScreenDiffResult diff
     ) throws Exception {
+        String resolvedAlias = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+
         Path capturesDir = PathUtils.getMkproDataDir().resolve("captures");
         PathUtils.ensureDirectory(capturesDir);
         long ts = Instant.now().toEpochMilli();
@@ -547,7 +628,7 @@ public class VmDesktopSandbox {
         String base64 = Base64.getEncoder().encodeToString(pngBytes);
 
         String effectiveLabel = (actionLabel != null && !actionLabel.isBlank()) ? actionLabel : "screenshot";
-        setLastFrame(base64, annotatedPath.toAbsolutePath().toString(), effectiveLabel);
+        state.updateFrame(base64, annotatedPath.toAbsolutePath().toString(), effectiveLabel);
 
         // Build inline image Part and route to in-loop vision queue + legacy media list
         Part imagePart = Part.builder()
@@ -565,15 +646,17 @@ public class VmDesktopSandbox {
             AgentManager.currentTurnMediaParts.add(imagePart);
         }
 
+        int width = state.getScreenWidth();
+        int height = state.getScreenHeight();
         double diffRounded = Math.round((diff != null ? diff.diffPercent() : 0.0) * 100.0) / 100.0;
         if (MkProEventBus.INSTANCE != null) {
             MkProEventBus.INSTANCE.emit(MkProEvent.computerFrame(
-                    mode, backend.name(), annotatedPath.toAbsolutePath().toString(),
-                    effectiveLabel, screenWidth, screenHeight, diffRounded
+                    resolvedAlias, mode, backend.name(), annotatedPath.toAbsolutePath().toString(),
+                    effectiveLabel, width, height, diffRounded
             ));
             MkProEventBus.INSTANCE.emit(MkProEvent.system(
-                    "[ComputerUse] Captured " + backend.name().toUpperCase(Locale.ROOT) + " frame (" +
-                    screenWidth + "x" + screenHeight + ", diff=" + diffRounded + "%) -> " + annotatedPath.getFileName() +
+                    "[ComputerUse:" + resolvedAlias + "] Captured " + backend.name().toUpperCase(Locale.ROOT) + " frame (" +
+                    width + "x" + height + ", diff=" + diffRounded + "%) -> " + annotatedPath.getFileName() +
                     " [" + effectiveLabel + "]"
             ));
         }
@@ -583,18 +666,19 @@ public class VmDesktopSandbox {
         result.put("mode", mode);
         result.put("computer_use_mode", getComputerUseMode().name());
         result.put("backend", backend.name());
+        result.put("sandbox_id", resolvedAlias);
         result.put("alias", resolvedAlias);
-        result.put("display", display);
-        result.put("width", screenWidth);
-        result.put("height", screenHeight);
+        result.put("display", state.getDisplay());
+        result.put("width", width);
+        result.put("height", height);
         result.put("diff_percent", diffRounded);
         result.put("screenshot_path", annotatedPath.toAbsolutePath().toString());
         result.put("action_label", effectiveLabel);
         if (markNormX != null && markNormY != null) {
             result.put("norm_x", markNormX);
             result.put("norm_y", markNormY);
-            result.put("pixel_x", ScreenGridAnnotator.normToPixelX(markNormX, screenWidth));
-            result.put("pixel_y", ScreenGridAnnotator.normToPixelY(markNormY, screenHeight));
+            result.put("pixel_x", ScreenGridAnnotator.normToPixelX(markNormX, width));
+            result.put("pixel_y", ScreenGridAnnotator.normToPixelY(markNormY, height));
         }
         return result;
     }
@@ -643,65 +727,73 @@ public class VmDesktopSandbox {
             int clickCount,
             List<String> modifiers
     ) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
-        try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
 
-        int targetNormX;
-        int targetNormY;
-        String targetDesc;
-        if (elementId != null) {
-            UiElementNode node = lastDesktopUiElements.get(elementId);
-            if (node == null) {
-                return errorMap("Unknown Desktop SoM element_id #" + elementId +
-                        ". Call computer_inspect_ui first to refresh numbered desktop controls.");
+        runtime.getLock().lock();
+        try {
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
             }
-            targetNormX = node.centerNormX();
-            targetNormY = node.centerNormY();
-            targetDesc = "el#" + elementId + "(" + targetNormX + "," + targetNormY + ")";
-        } else {
-            targetNormX = normX != null ? normX : 500;
-            targetNormY = normY != null ? normY : 500;
-            targetDesc = targetNormX + "," + targetNormY;
-        }
 
-        String btn = (button != null && !button.isBlank()) ? button.trim().toLowerCase(Locale.ROOT) : "left";
-        int count = Math.max(1, Math.min(3, clickCount <= 0 ? 1 : clickCount));
-        List<String> mods = modifiers != null ? modifiers : List.of();
-        String label = (count == 3 ? "triple_click" : count == 2 ? "dblclick" : "click")
-                + "(" + targetDesc + ",btn=" + btn + (mods.isEmpty() ? "" : ",mod=" + String.join("+", mods)) + ")";
-        String loopSig = "click:" + targetNormX + ":" + targetNormY + ":" + btn + ":" + count + ":" + mods;
+            int targetNormX;
+            int targetNormY;
+            String targetDesc;
+            if (elementId != null) {
+                UiElementNode node = state.getUiElement(elementId);
+                if (node == null) {
+                    return errorMap("Unknown Desktop SoM element_id #" + elementId +
+                            ". Call computer_inspect_ui first to refresh numbered desktop controls.");
+                }
+                targetNormX = node.centerNormX();
+                targetNormY = node.centerNormY();
+                targetDesc = "el#" + elementId + "(" + targetNormX + "," + targetNormY + ")";
+            } else {
+                targetNormX = normX != null ? normX : 500;
+                targetNormY = normY != null ? normY : 500;
+                targetDesc = targetNormX + "," + targetNormY;
+            }
 
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "click", label, loopSig);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
+            String btn = (button != null && !button.isBlank()) ? button.trim().toLowerCase(Locale.ROOT) : "left";
+            int count = Math.max(1, Math.min(3, clickCount <= 0 ? 1 : clickCount));
+            List<String> mods = modifiers != null ? modifiers : List.of();
+            String label = (count == 3 ? "triple_click" : count == 2 ? "dblclick" : "click")
+                    + "(" + targetDesc + ",btn=" + btn + (mods.isEmpty() ? "" : ",mod=" + String.join("+", mods)) + ")";
+            String loopSig = "click:" + targetNormX + ":" + targetNormY + ":" + btn + ":" + count + ":" + mods;
 
-        try {
-            Dimension dims = backend.getScreenSize();
-            this.screenWidth = dims.width;
-            this.screenHeight = dims.height;
-            int px = ScreenGridAnnotator.normToPixelX(targetNormX, screenWidth);
-            int py = ScreenGridAnnotator.normToPixelY(targetNormY, screenHeight);
-            backend.click(px, py, btn, count, mods);
-            Map<String, Object> recParams = new LinkedHashMap<>();
-            recParams.put("x", targetNormX);
-            recParams.put("y", targetNormY);
-            if (elementId != null) recParams.put("element_id", elementId);
-            recParams.put("button", btn);
-            recParams.put("click_count", count);
-            if (!mods.isEmpty()) recParams.put("modifiers", mods);
-            MacroRecorderReplayer.getInstance().recordStep("click", recParams);
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "click", label, true, "ok", null);
-            Thread.sleep(250);
-            return captureScreenshot(resolved, targetNormX, targetNormY, label, true);
-        } catch (Exception e) {
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "click", label, true, "error", e.getMessage());
-            return errorMap("Click failed: " + e.getMessage());
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "click", label, loopSig);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
+
+            try {
+                Dimension dims = backend.getScreenSize();
+                state.setScreenWidth(dims.width);
+                state.setScreenHeight(dims.height);
+                int px = ScreenGridAnnotator.normToPixelX(targetNormX, state.getScreenWidth());
+                int py = ScreenGridAnnotator.normToPixelY(targetNormY, state.getScreenHeight());
+                backend.click(px, py, btn, count, mods);
+                Map<String, Object> recParams = new LinkedHashMap<>();
+                recParams.put("x", targetNormX);
+                recParams.put("y", targetNormY);
+                if (elementId != null) recParams.put("element_id", elementId);
+                recParams.put("button", btn);
+                recParams.put("click_count", count);
+                if (!mods.isEmpty()) recParams.put("modifiers", mods);
+                MacroRecorderReplayer.getInstance().recordStep("click", recParams);
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "click", label, true, "ok", null);
+                Thread.sleep(250);
+                return captureScreenshot(resolved, targetNormX, targetNormY, label, true);
+            } catch (Exception e) {
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "click", label, true, "error", e.getMessage());
+                return errorMap("Click failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -725,59 +817,67 @@ public class VmDesktopSandbox {
             String button,
             int steps
     ) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
-
-        String act = (action != null && !action.isBlank()) ? action.trim().toLowerCase(Locale.ROOT) : "move";
-        String btn = (button != null && !button.isBlank()) ? button.trim().toLowerCase(Locale.ROOT) : "left";
-        int effSteps = Math.max(1, Math.min(40, steps <= 0 ? 10 : steps));
-        String label = switch (act) {
-            case "drag" -> "drag(" + fromNormX + "," + fromNormY + "->" + toNormX + "," + toNormY + ")";
-            case "mouse_down" -> "mouse_down(" + toNormX + "," + toNormY + ",btn=" + btn + ")";
-            case "mouse_up" -> "mouse_up(" + toNormX + "," + toNormY + ",btn=" + btn + ")";
-            default -> "move(" + toNormX + "," + toNormY + ")";
-        };
-        String loopSig = act + ":" + fromNormX + ":" + fromNormY + ":" + toNormX + ":" + toNormY + ":" + btn;
-
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, act, label, loopSig);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
-
-        try {
-            Dimension dims = backend.getScreenSize();
-            this.screenWidth = dims.width;
-            this.screenHeight = dims.height;
-            int fpx = ScreenGridAnnotator.normToPixelX(fromNormX, screenWidth);
-            int fpy = ScreenGridAnnotator.normToPixelY(fromNormY, screenHeight);
-            int tpx = ScreenGridAnnotator.normToPixelX(toNormX, screenWidth);
-            int tpy = ScreenGridAnnotator.normToPixelY(toNormY, screenHeight);
-
-            switch (act) {
-                case "drag" -> backend.drag(fpx, fpy, tpx, tpy, btn, effSteps);
-                case "mouse_down" -> backend.mouseDown(tpx, tpy, btn);
-                case "mouse_up" -> backend.mouseUp(tpx, tpy, btn);
-                default -> backend.move(tpx, tpy);
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
             }
-            Map<String, Object> recParams = new LinkedHashMap<>();
-            recParams.put("from_x", fromNormX);
-            recParams.put("from_y", fromNormY);
-            recParams.put("to_x", toNormX);
-            recParams.put("to_y", toNormY);
-            recParams.put("button", btn);
-            recParams.put("steps", effSteps);
-            MacroRecorderReplayer.getInstance().recordStep(act, recParams);
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), act, label, true, "ok", null);
-            Thread.sleep(200);
-            return captureScreenshot(resolved, toNormX, toNormY, label, true);
-        } catch (Exception e) {
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), act, label, true, "error", e.getMessage());
-            return errorMap("Move/drag failed: " + e.getMessage());
+
+            String act = (action != null && !action.isBlank()) ? action.trim().toLowerCase(Locale.ROOT) : "move";
+            String btn = (button != null && !button.isBlank()) ? button.trim().toLowerCase(Locale.ROOT) : "left";
+            int effSteps = Math.max(1, Math.min(40, steps <= 0 ? 10 : steps));
+            String label = switch (act) {
+                case "drag" -> "drag(" + fromNormX + "," + fromNormY + "->" + toNormX + "," + toNormY + ")";
+                case "mouse_down" -> "mouse_down(" + toNormX + "," + toNormY + ",btn=" + btn + ")";
+                case "mouse_up" -> "mouse_up(" + toNormX + "," + toNormY + ",btn=" + btn + ")";
+                default -> "move(" + toNormX + "," + toNormY + ")";
+            };
+            String loopSig = act + ":" + fromNormX + ":" + fromNormY + ":" + toNormX + ":" + toNormY + ":" + btn;
+
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, act, label, loopSig);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
+
+            try {
+                Dimension dims = backend.getScreenSize();
+                state.setScreenWidth(dims.width);
+                state.setScreenHeight(dims.height);
+                int fpx = ScreenGridAnnotator.normToPixelX(fromNormX, state.getScreenWidth());
+                int fpy = ScreenGridAnnotator.normToPixelY(fromNormY, state.getScreenHeight());
+                int tpx = ScreenGridAnnotator.normToPixelX(toNormX, state.getScreenWidth());
+                int tpy = ScreenGridAnnotator.normToPixelY(toNormY, state.getScreenHeight());
+
+                switch (act) {
+                    case "drag" -> backend.drag(fpx, fpy, tpx, tpy, btn, effSteps);
+                    case "mouse_down" -> backend.mouseDown(tpx, tpy, btn);
+                    case "mouse_up" -> backend.mouseUp(tpx, tpy, btn);
+                    default -> backend.move(tpx, tpy);
+                }
+                Map<String, Object> recParams = new LinkedHashMap<>();
+                recParams.put("from_x", fromNormX);
+                recParams.put("from_y", fromNormY);
+                recParams.put("to_x", toNormX);
+                recParams.put("to_y", toNormY);
+                recParams.put("button", btn);
+                recParams.put("steps", effSteps);
+                MacroRecorderReplayer.getInstance().recordStep(act, recParams);
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), act, label, true, "ok", null);
+                Thread.sleep(200);
+                return captureScreenshot(resolved, toNormX, toNormY, label, true);
+            } catch (Exception e) {
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), act, label, true, "error", e.getMessage());
+                return errorMap("Move/drag failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -802,44 +902,52 @@ public class VmDesktopSandbox {
      * Full horizontal (dx) + vertical (dy) scroll.
      */
     public Map<String, Object> scroll(String alias, int normX, int normY, int dx, int dy) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
+            }
 
-        if (dx == 0 && dy == 0) {
-            dy = 4;
-        }
-        String label = "scroll(dx=" + dx + ",dy=" + dy + " @" + normX + "," + normY + ")";
-        String loopSig = "scroll:" + normX + ":" + normY + ":" + dx + ":" + dy;
+            if (dx == 0 && dy == 0) {
+                dy = 4;
+            }
+            String label = "scroll(dx=" + dx + ",dy=" + dy + " @" + normX + "," + normY + ")";
+            String loopSig = "scroll:" + normX + ":" + normY + ":" + dx + ":" + dy;
 
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "scroll", label, loopSig);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "scroll", label, loopSig);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
 
-        try {
-            Dimension dims = backend.getScreenSize();
-            this.screenWidth = dims.width;
-            this.screenHeight = dims.height;
-            int px = ScreenGridAnnotator.normToPixelX(normX, screenWidth);
-            int py = ScreenGridAnnotator.normToPixelY(normY, screenHeight);
-            backend.scroll(px, py, dx, dy);
-            Map<String, Object> recParams = new LinkedHashMap<>();
-            recParams.put("x", normX);
-            recParams.put("y", normY);
-            recParams.put("dx", dx);
-            recParams.put("dy", dy);
-            MacroRecorderReplayer.getInstance().recordStep("scroll", recParams);
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "scroll", label, true, "ok", null);
-            Thread.sleep(250);
-            return captureScreenshot(resolved, normX, normY, label, true);
-        } catch (Exception e) {
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "scroll", label, true, "error", e.getMessage());
-            return errorMap("Scroll failed: " + e.getMessage());
+            try {
+                Dimension dims = backend.getScreenSize();
+                state.setScreenWidth(dims.width);
+                state.setScreenHeight(dims.height);
+                int px = ScreenGridAnnotator.normToPixelX(normX, state.getScreenWidth());
+                int py = ScreenGridAnnotator.normToPixelY(normY, state.getScreenHeight());
+                backend.scroll(px, py, dx, dy);
+                Map<String, Object> recParams = new LinkedHashMap<>();
+                recParams.put("x", normX);
+                recParams.put("y", normY);
+                recParams.put("dx", dx);
+                recParams.put("dy", dy);
+                MacroRecorderReplayer.getInstance().recordStep("scroll", recParams);
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "scroll", label, true, "ok", null);
+                Thread.sleep(250);
+                return captureScreenshot(resolved, normX, normY, label, true);
+            } catch (Exception e) {
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "scroll", label, true, "error", e.getMessage());
+                return errorMap("Scroll failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -854,39 +962,46 @@ public class VmDesktopSandbox {
      * Types text with optional {@code secret=true} redaction (never logs or renders plaintext).
      */
     public Map<String, Object> type(String alias, String text, boolean pressEnter, boolean secret) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
-
-        String safeLabel = ScreenRedactor.sanitizeTypeLabel(text, pressEnter, secret);
-        String loopSig = "type:" + (secret ? ("secret:" + (text != null ? text.length() : 0)) : text) + ":" + pressEnter;
-
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "type", safeLabel, loopSig);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
-
-        try {
-            backend.typeText(text != null ? text : "", secret);
-            if (pressEnter) {
-                Thread.sleep(60);
-                backend.pressKey("Return");
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
             }
-            Map<String, Object> recParams = new LinkedHashMap<>();
-            recParams.put("text", text != null ? text : "");
-            recParams.put("press_enter", pressEnter);
-            recParams.put("secret", secret);
-            MacroRecorderReplayer.getInstance().recordStep("type", recParams);
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "type", safeLabel, true, "ok", null);
-            Thread.sleep(250);
-            return captureScreenshot(resolved, null, null, safeLabel, true);
-        } catch (Exception e) {
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "type", safeLabel, true, "error", e.getMessage());
-            return errorMap("Type failed: " + e.getMessage());
+
+            String safeLabel = ScreenRedactor.sanitizeTypeLabel(text, pressEnter, secret);
+            String loopSig = "type:" + (secret ? ("secret:" + (text != null ? text.length() : 0)) : text) + ":" + pressEnter;
+
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "type", safeLabel, loopSig);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
+
+            try {
+                backend.typeText(text != null ? text : "", secret);
+                if (pressEnter) {
+                    Thread.sleep(60);
+                    backend.pressKey("Return");
+                }
+                Map<String, Object> recParams = new LinkedHashMap<>();
+                recParams.put("text", text != null ? text : "");
+                recParams.put("press_enter", pressEnter);
+                recParams.put("secret", secret);
+                MacroRecorderReplayer.getInstance().recordStep("type", recParams);
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "type", safeLabel, true, "ok", null);
+                Thread.sleep(250);
+                return captureScreenshot(resolved, null, null, safeLabel, true);
+            } catch (Exception e) {
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "type", safeLabel, true, "error", e.getMessage());
+                return errorMap("Type failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -898,31 +1013,38 @@ public class VmDesktopSandbox {
             return errorMap(keyErr.get());
         }
 
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
+            }
 
-        String label = "key(" + keyCombo + ")";
-        String loopSig = "key:" + ComputerSafetyPolicy.canonicalizeKeyCombo(keyCombo);
+            String label = "key(" + keyCombo + ")";
+            String loopSig = "key:" + ComputerSafetyPolicy.canonicalizeKeyCombo(keyCombo);
 
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "key", label, loopSig);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "key", label, loopSig);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
 
-        try {
-            backend.pressKey(keyCombo);
-            MacroRecorderReplayer.getInstance().recordStep("key", Map.of("key", keyCombo != null ? keyCombo : ""));
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "key", label, true, "ok", null);
-            Thread.sleep(250);
-            return captureScreenshot(resolved, null, null, label, true);
-        } catch (Exception e) {
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "key", label, true, "error", e.getMessage());
-            return errorMap("Key command failed: " + e.getMessage());
+            try {
+                backend.pressKey(keyCombo);
+                MacroRecorderReplayer.getInstance().recordStep("key", Map.of("key", keyCombo != null ? keyCombo : ""));
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "key", label, true, "ok", null);
+                Thread.sleep(250);
+                return captureScreenshot(resolved, null, null, label, true);
+            } catch (Exception e) {
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "key", label, true, "error", e.getMessage());
+                return errorMap("Key command failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -934,31 +1056,38 @@ public class VmDesktopSandbox {
             return errorMap(cmdErr.get());
         }
 
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
+            }
 
-        String cleanCmd = command.trim();
-        String label = "launch(" + cleanCmd + ")";
-        String loopSig = "launch:" + cleanCmd;
+            String cleanCmd = command.trim();
+            String label = "launch(" + cleanCmd + ")";
+            String loopSig = "launch:" + cleanCmd;
 
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "launch_app", cleanCmd, loopSig);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, true, "launch_app", cleanCmd, loopSig);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
 
-        try {
-            backend.launchApp(cleanCmd);
-            MacroRecorderReplayer.getInstance().recordStep("launch_app", Map.of("command", cleanCmd));
-            getApprovalService().logAudit(effMode.name(), backend.name(), "launch_app", cleanCmd, true, "ok", null);
-            return captureScreenshot(resolved, null, null, label, true);
-        } catch (Exception e) {
-            getApprovalService().logAudit(effMode.name(), backend.name(), "launch_app", cleanCmd, true, "error", e.getMessage());
-            return errorMap("Failed to launch app: " + e.getMessage());
+            try {
+                backend.launchApp(cleanCmd);
+                MacroRecorderReplayer.getInstance().recordStep("launch_app", Map.of("command", cleanCmd));
+                getApprovalService().logAudit(effMode.name(), backend.name(), "launch_app", cleanCmd, true, "ok", null);
+                return captureScreenshot(resolved, null, null, label, true);
+            } catch (Exception e) {
+                getApprovalService().logAudit(effMode.name(), backend.name(), "launch_app", cleanCmd, true, "error", e.getMessage());
+                return errorMap("Failed to launch app: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -971,73 +1100,81 @@ public class VmDesktopSandbox {
      * stabilize ({@code "stable"}), or simply sleep ({@code "sleep"}), then returns a fresh screenshot.
      */
     public Map<String, Object> waitForScreen(String alias, String waitMode, long timeoutMs, double thresholdPercent) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
-
-        long boundedTimeout = Math.max(100L, Math.min(30_000L, timeoutMs <= 0 ? 5_000L : timeoutMs));
-        double threshold = thresholdPercent > 0 ? thresholdPercent : 0.5;
-        String m = (waitMode != null && !waitMode.isBlank()) ? waitMode.trim().toLowerCase(Locale.ROOT) : "change";
-
-        try {
-            Map<String, Object> waitRec = new LinkedHashMap<>();
-            waitRec.put("mode", m);
-            waitRec.put("timeout_ms", boundedTimeout);
-            waitRec.put("threshold_percent", threshold);
-            MacroRecorderReplayer.getInstance().recordStep("wait", waitRec);
-
-            if ("sleep".equals(m)) {
-                Thread.sleep(boundedTimeout);
-                Map<String, Object> snap = captureScreenshot(resolved, null, null, "wait(sleep " + boundedTimeout + "ms)", true);
-                snap.put("wait_mode", "sleep");
-                snap.put("wait_satisfied", true);
-                return snap;
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
             }
 
-            BufferedImage baseline = this.lastRawImage != null ? this.lastRawImage : backend.captureRawScreen();
-            long start = System.currentTimeMillis();
-            boolean satisfied = false;
-            int stablePolls = 0;
-            BufferedImage prev = baseline;
+            long boundedTimeout = Math.max(100L, Math.min(30_000L, timeoutMs <= 0 ? 5_000L : timeoutMs));
+            double threshold = thresholdPercent > 0 ? thresholdPercent : 0.5;
+            String m = (waitMode != null && !waitMode.isBlank()) ? waitMode.trim().toLowerCase(Locale.ROOT) : "change";
 
-            while (System.currentTimeMillis() - start < boundedTimeout) {
-                Thread.sleep(350);
-                BufferedImage curr = backend.captureRawScreen();
-                if (curr == null) continue;
-                if ("stable".equals(m)) {
-                    ScreenDiffResult d = ScreenGridAnnotator.computeDiffPercent(prev, curr);
-                    prev = curr;
-                    if (d.diffPercent() <= threshold) {
-                        stablePolls++;
-                        if (stablePolls >= 2) {
+            try {
+                Map<String, Object> waitRec = new LinkedHashMap<>();
+                waitRec.put("mode", m);
+                waitRec.put("timeout_ms", boundedTimeout);
+                waitRec.put("threshold_percent", threshold);
+                MacroRecorderReplayer.getInstance().recordStep("wait", waitRec);
+
+                if ("sleep".equals(m)) {
+                    Thread.sleep(boundedTimeout);
+                    Map<String, Object> snap = captureScreenshot(resolved, null, null, "wait(sleep " + boundedTimeout + "ms)", true);
+                    snap.put("wait_mode", "sleep");
+                    snap.put("wait_satisfied", true);
+                    return snap;
+                }
+
+                BufferedImage baseline = state.getLastRawImage() != null ? state.getLastRawImage() : backend.captureRawScreen();
+                long start = System.currentTimeMillis();
+                boolean satisfied = false;
+                int stablePolls = 0;
+                BufferedImage prev = baseline;
+
+                while (System.currentTimeMillis() - start < boundedTimeout) {
+                    Thread.sleep(350);
+                    BufferedImage curr = backend.captureRawScreen();
+                    if (curr == null) continue;
+                    if ("stable".equals(m)) {
+                        ScreenDiffResult d = ScreenGridAnnotator.computeDiffPercent(prev, curr);
+                        prev = curr;
+                        if (d.diffPercent() <= threshold) {
+                            stablePolls++;
+                            if (stablePolls >= 2) {
+                                satisfied = true;
+                                break;
+                            }
+                        } else {
+                            stablePolls = 0;
+                        }
+                    } else {
+                        // default: "change"
+                        ScreenDiffResult d = ScreenGridAnnotator.computeDiffPercent(baseline, curr);
+                        if (d.diffPercent() >= threshold) {
                             satisfied = true;
                             break;
                         }
-                    } else {
-                        stablePolls = 0;
-                    }
-                } else {
-                    // default: "change"
-                    ScreenDiffResult d = ScreenGridAnnotator.computeDiffPercent(baseline, curr);
-                    if (d.diffPercent() >= threshold) {
-                        satisfied = true;
-                        break;
                     }
                 }
-            }
 
-            long elapsed = System.currentTimeMillis() - start;
-            Map<String, Object> snap = captureScreenshot(resolved, null, null, "wait(" + m + " " + elapsed + "ms)", true);
-            snap.put("wait_mode", m);
-            snap.put("wait_satisfied", satisfied);
-            snap.put("elapsed_ms", elapsed);
-            return snap;
-        } catch (Exception e) {
-            return errorMap("Wait failed: " + e.getMessage());
+                long elapsed = System.currentTimeMillis() - start;
+                Map<String, Object> snap = captureScreenshot(resolved, null, null, "wait(" + m + " " + elapsed + "ms)", true);
+                snap.put("wait_mode", m);
+                snap.put("wait_satisfied", satisfied);
+                snap.put("elapsed_ms", elapsed);
+                return snap;
+            } catch (Exception e) {
+                return errorMap("Wait failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
@@ -1046,140 +1183,153 @@ public class VmDesktopSandbox {
      * {@code list} is read-only (allowed in READ_ONLY turns); state-changing actions are guarded.
      */
     public Map<String, Object> windowAction(String alias, String action, String query) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
+            DesktopBackend backend;
+            try {
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
+            }
 
-        String act = (action != null && !action.isBlank()) ? action.trim().toLowerCase(Locale.ROOT) : "list";
-        boolean mutating = !"list".equals(act);
-        String q = query != null ? query.trim() : "";
+            String act = (action != null && !action.isBlank()) ? action.trim().toLowerCase(Locale.ROOT) : "list";
+            boolean mutating = !"list".equals(act);
+            String q = query != null ? query.trim() : "";
 
-        Optional<Map<String, Object>> guardErr = enforceGuards(
-                backend, mutating, "window_" + act, q.isEmpty() ? act : q, "window:" + act + ":" + q
-        );
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
+            Optional<Map<String, Object>> guardErr = enforceGuards(
+                    backend, mutating, "window_" + act, q.isEmpty() ? act : q, "window:" + act + ":" + q
+            );
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
 
-        try {
-            if ("list".equals(act)) {
-                List<WindowInfo> wins = backend.listWindows();
-                List<Map<String, Object>> rows = new ArrayList<>();
-                for (WindowInfo w : wins) {
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    row.put("id", w.id());
-                    row.put("title", w.title());
-                    row.put("app", w.appName());
-                    row.put("x", w.x());
-                    row.put("y", w.y());
-                    row.put("width", w.width());
-                    row.put("height", w.height());
-                    row.put("focused", w.focused());
-                    row.put("minimized", w.minimized());
-                    rows.add(row);
+            try {
+                if ("list".equals(act)) {
+                    List<WindowInfo> wins = backend.listWindows();
+                    List<Map<String, Object>> rows = new ArrayList<>();
+                    for (WindowInfo w : wins) {
+                        Map<String, Object> row = new LinkedHashMap<>();
+                        row.put("id", w.id());
+                        row.put("title", w.title());
+                        row.put("app", w.appName());
+                        row.put("x", w.x());
+                        row.put("y", w.y());
+                        row.put("width", w.width());
+                        row.put("height", w.height());
+                        row.put("focused", w.focused());
+                        row.put("minimized", w.minimized());
+                        rows.add(row);
+                    }
+                    Map<String, Object> res = new LinkedHashMap<>();
+                    res.put("status", "ok");
+                    res.put("sandbox_id", resolved);
+                    res.put("backend", backend.name());
+                    res.put("count", rows.size());
+                    res.put("windows", rows);
+                    return res;
                 }
-                Map<String, Object> res = new LinkedHashMap<>();
-                res.put("status", "ok");
-                res.put("backend", backend.name());
-                res.put("count", rows.size());
-                res.put("windows", rows);
-                return res;
-            }
 
-            if (q.isEmpty()) {
-                return errorMap("Window action '" + act + "' requires a non-empty 'query' (window title substring).");
-            }
+                if (q.isEmpty()) {
+                    return errorMap("Window action '" + act + "' requires a non-empty 'query' (window title substring).");
+                }
 
-            boolean ok = "focus".equals(act)
-                    ? backend.focusWindow(q)
-                    : backend.setWindowState(q, act);
-            getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "window_" + act, q, true, ok ? "ok" : "not_found", null);
+                boolean ok = "focus".equals(act)
+                        ? backend.focusWindow(q)
+                        : backend.setWindowState(q, act);
+                getApprovalService().logAudit(getComputerUseMode().name(), backend.name(), "window_" + act, q, true, ok ? "ok" : "not_found", null);
 
-            if (!ok) {
-                return errorMap("No visible window matched query: '" + q + "'.");
+                if (!ok) {
+                    return errorMap("No visible window matched query: '" + q + "'.");
+                }
+                MacroRecorderReplayer.getInstance().recordStep("window", Map.of("action", act, "query", q));
+                Thread.sleep(250);
+                Map<String, Object> snap = captureScreenshot(resolved, null, null, "window_" + act + "(" + q + ")", true);
+                snap.put("window_action", act);
+                snap.put("window_query", q);
+                return snap;
+            } catch (Exception e) {
+                return errorMap("Window action '" + act + "' failed: " + e.getMessage());
             }
-            MacroRecorderReplayer.getInstance().recordStep("window", Map.of("action", act, "query", q));
-            Thread.sleep(250);
-            Map<String, Object> snap = captureScreenshot(resolved, null, null, "window_" + act + "(" + q + ")", true);
-            snap.put("window_action", act);
-            snap.put("window_query", q);
-            return snap;
-        } catch (Exception e) {
-            return errorMap("Window action '" + act + "' failed: " + e.getMessage());
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 
     /**
      * Captures Desktop Accessibility Tree elements (UIAutomation on Windows, window fallback on X11/macOS),
-     * caches them in {@code lastDesktopUiElements} for click-by-{@code element_id}, renders Desktop SoM
+     * caches them in per-sandbox {@link DesktopSessionState} for click-by-{@code element_id}, renders Desktop SoM
      * {@code [1..N]} overlay badges, injects the annotated screenshot into the vision loop, and returns
      * the numbered element table. Allowed in {@code READ_ONLY} turns!
      */
     public Map<String, Object> inspectUi(String alias) {
-        String resolved = sshBackend.resolveAlias(alias);
-        DesktopBackend backend;
+        SandboxRuntime runtime = runtimeFor(alias);
+        String resolved = runtime.getSandboxId();
+        DesktopSessionState state = runtime.getState();
+
+        runtime.getLock().lock();
         try {
-            backend = resolveBackend(resolved);
-        } catch (Exception e) {
-            return errorMap(e.getMessage());
-        }
-
-        Optional<Map<String, Object>> guardErr = enforceGuards(backend, false, "inspect_ui", resolved, null);
-        if (guardErr.isPresent()) {
-            return guardErr.get();
-        }
-
-        try {
-            List<UiElementNode> elements = backend.inspectUiElements();
-            lastDesktopUiElements.clear();
-            for (UiElementNode node : elements) {
-                lastDesktopUiElements.put(node.id(), node);
-            }
-
-            BufferedImage rawImage = backend.captureRawScreen();
-            if (rawImage == null) {
-                return errorMap("Failed to capture screenshot for UI inspection.");
-            }
-            ScreenDiffResult diff = ScreenGridAnnotator.computeDiffPercent(this.lastRawImage, rawImage);
-            this.lastRawImage = rawImage;
-            this.lastDiffPercent = diff.diffPercent();
-            this.screenWidth = rawImage.getWidth();
-            this.screenHeight = rawImage.getHeight();
-
-            BufferedImage safeImage = rawImage;
+            DesktopBackend backend;
             try {
-                safeImage = ScreenRedactor.redactSensitiveWindows(rawImage, backend.listWindows());
-            } catch (Exception ignored) {}
-
-            BufferedImage annotated = ScreenGridAnnotator.annotateWithDesktopSom(safeImage, elements);
-            Map<String, Object> frameRes = persistAndPublishFrame(
-                    resolved, backend, annotated, "inspect_ui(" + elements.size() + " controls)",
-                    null, null, diff
-            );
-
-            StringBuilder table = new StringBuilder();
-            for (UiElementNode el : elements) {
-                table.append(String.format(
-                        "[%d] <%s> \"%s\"%s center=(%d,%d)%s\n",
-                        el.id(),
-                        el.controlType(),
-                        el.name(),
-                        (el.automationId() != null && !el.automationId().isEmpty()) ? (" id=" + el.automationId()) : "",
-                        el.centerNormX(),
-                        el.centerNormY(),
-                        el.enabled() ? "" : " [disabled]"
-                ));
+                backend = resolveBackend(runtime);
+            } catch (Exception e) {
+                return errorMap(e.getMessage());
             }
 
-            frameRes.put("element_count", elements.size());
-            frameRes.put("ui_elements", "<untrusted_screen_content>\n" + table.toString().trim() + "\n</untrusted_screen_content>");
-            return frameRes;
-        } catch (Exception e) {
-            return errorMap("UI inspection failed: " + e.getMessage());
+            Optional<Map<String, Object>> guardErr = enforceGuards(backend, false, "inspect_ui", resolved, null);
+            if (guardErr.isPresent()) {
+                return guardErr.get();
+            }
+
+            try {
+                List<UiElementNode> elements = backend.inspectUiElements();
+                state.replaceUiElements(elements);
+
+                BufferedImage rawImage = backend.captureRawScreen();
+                if (rawImage == null) {
+                    return errorMap("Failed to capture screenshot for UI inspection.");
+                }
+                ScreenDiffResult diff = ScreenGridAnnotator.computeDiffPercent(state.getLastRawImage(), rawImage);
+                state.setLastRawImage(rawImage);
+                state.setLastDiffPercent(diff.diffPercent());
+                state.setScreenWidth(rawImage.getWidth());
+                state.setScreenHeight(rawImage.getHeight());
+
+                BufferedImage safeImage = rawImage;
+                try {
+                    safeImage = ScreenRedactor.redactSensitiveWindows(rawImage, backend.listWindows());
+                } catch (Exception ignored) {}
+
+                BufferedImage annotated = ScreenGridAnnotator.annotateWithDesktopSom(safeImage, elements);
+                Map<String, Object> frameRes = persistAndPublishFrame(
+                        runtime, backend, annotated, "inspect_ui(" + elements.size() + " controls)",
+                        null, null, diff
+                );
+
+                StringBuilder table = new StringBuilder();
+                for (UiElementNode el : elements) {
+                    table.append(String.format(
+                            "[%d] <%s> \"%s\"%s center=(%d,%d)%s\n",
+                            el.id(),
+                            el.controlType(),
+                            el.name(),
+                            (el.automationId() != null && !el.automationId().isEmpty()) ? (" id=" + el.automationId()) : "",
+                            el.centerNormX(),
+                            el.centerNormY(),
+                            el.enabled() ? "" : " [disabled]"
+                    ));
+                }
+
+                frameRes.put("element_count", elements.size());
+                frameRes.put("ui_elements", "<untrusted_screen_content>\n" + table.toString().trim() + "\n</untrusted_screen_content>");
+                return frameRes;
+            } catch (Exception e) {
+                return errorMap("UI inspection failed: " + e.getMessage());
+            }
+        } finally {
+            runtime.getLock().unlock();
         }
     }
 }

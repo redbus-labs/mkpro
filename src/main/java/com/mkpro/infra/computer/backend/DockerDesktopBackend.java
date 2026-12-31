@@ -39,6 +39,14 @@ public class DockerDesktopBackend implements DesktopBackend {
         setDisplay(display);
     }
 
+    public DockerDesktopBackend(String containerName, String imageName, String display) {
+        setContainerName(containerName);
+        if (imageName != null && !imageName.isBlank()) {
+            setImageName(imageName);
+        }
+        setDisplay(display);
+    }
+
     public String getContainerName() {
         return containerName;
     }
@@ -178,6 +186,35 @@ public class DockerDesktopBackend implements DesktopBackend {
         try {
             ProcOutput inspect = runProcess(List.of("docker", "inspect", "-f", "{{.State.Running}}", this.containerName), 5);
             return inspect.exitCode == 0 && "true".equalsIgnoreCase(inspect.stdout.trim());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Checks whether the configured X11 display socket is ready inside the running container.
+     */
+    public boolean isDisplayReady() {
+        try {
+            String disp = X11CommandBuilder.sanitizeDisplay(this.display);
+            String xSocket = X11CommandBuilder.displaySocketPath(disp);
+            ProcOutput out = execInContainer("[ -e " + xSocket + " ] && echo READY || echo STOPPED", 5);
+            return out.exitCode == 0 && out.stdout != null && out.stdout.contains("READY");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Stops the Docker container if running. Returns true if stopped cleanly.
+     */
+    public boolean stopContainer() {
+        try {
+            if (!isAvailable()) {
+                return false;
+            }
+            ProcOutput out = runProcess(List.of("docker", "stop", this.containerName), 15);
+            return out.exitCode == 0;
         } catch (Exception ignored) {
             return false;
         }

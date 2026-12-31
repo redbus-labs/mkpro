@@ -76,6 +76,11 @@ class ShutdownHandler {
             try { context.getRabbitMqWorkerService().stop(); } catch (Exception ignored) {}
         }
 
+        // Disconnect all active SSH / sandbox sessions cleanly
+        try {
+            com.mkpro.infra.ssh.SshSessionManager.getInstance().disconnectAll();
+        } catch (Throwable ignored) {}
+
         if (context.getDiscoveryService() != null) {
             context.getDiscoveryService().stop();
         }

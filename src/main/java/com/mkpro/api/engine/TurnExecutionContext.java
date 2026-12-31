@@ -30,17 +30,18 @@ public final class TurnExecutionContext {
     private final String requestId;
     private final String sessionId;
     private final ApprovalPolicy approvalPolicy;
-    private final AtomicLong promptTokens = new AtomicLong(0);
-    private final AtomicLong completionTokens = new AtomicLong(0);
-    private final AtomicLong totalTokens = new AtomicLong(0);
-    private final List<Part> mediaParts = new CopyOnWriteArrayList<>();
+    private final AtomicLong promptTokens;
+    private final AtomicLong completionTokens;
+    private final AtomicLong totalTokens;
+    private final List<Part> mediaParts;
     private final Deque<Part> inLoopMediaParts = new ArrayDeque<>();
     private final Object inLoopMediaLock = new Object();
-    private final List<String> toolsUsed = new CopyOnWriteArrayList<>();
-    private final List<String> modifiedFiles = new CopyOnWriteArrayList<>();
-    private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private final List<String> toolsUsed;
+    private final List<String> modifiedFiles;
+    private final AtomicBoolean cancelled;
 
     private volatile String lastDelegatedAgent;
+    private volatile String sandboxId;
     private volatile Consumer<CanonicalDtos.TurnStreamEvent> liveEventSink;
     private volatile Object clientYieldState; // Phase 4 hook for hybrid client tool yield
 
@@ -48,10 +49,77 @@ public final class TurnExecutionContext {
                                 String sessionId,
                                 ApprovalPolicy approvalPolicy,
                                 Consumer<CanonicalDtos.TurnStreamEvent> liveEventSink) {
-        this.requestId = requestId != null ? requestId : "";
-        this.sessionId = sessionId != null ? sessionId : "";
-        this.approvalPolicy = approvalPolicy != null ? approvalPolicy : ApprovalPolicy.AUTO_APPROVE;
+        this(
+                requestId != null ? requestId : "",
+                sessionId != null ? sessionId : "",
+                approvalPolicy != null ? approvalPolicy : ApprovalPolicy.AUTO_APPROVE,
+                new AtomicLong(0),
+                new AtomicLong(0),
+                new AtomicLong(0),
+                new CopyOnWriteArrayList<>(),
+                new CopyOnWriteArrayList<>(),
+                new CopyOnWriteArrayList<>(),
+                new AtomicBoolean(false),
+                liveEventSink,
+                null
+        );
+    }
+
+    private TurnExecutionContext(String requestId,
+                                 String sessionId,
+                                 ApprovalPolicy approvalPolicy,
+                                 AtomicLong promptTokens,
+                                 AtomicLong completionTokens,
+                                 AtomicLong totalTokens,
+                                 List<Part> mediaParts,
+                                 List<String> toolsUsed,
+                                 List<String> modifiedFiles,
+                                 AtomicBoolean cancelled,
+                                 Consumer<CanonicalDtos.TurnStreamEvent> liveEventSink,
+                                 String sandboxId) {
+        this.requestId = requestId;
+        this.sessionId = sessionId;
+        this.approvalPolicy = approvalPolicy;
+        this.promptTokens = promptTokens;
+        this.completionTokens = completionTokens;
+        this.totalTokens = totalTokens;
+        this.mediaParts = mediaParts;
+        this.toolsUsed = toolsUsed;
+        this.modifiedFiles = modifiedFiles;
+        this.cancelled = cancelled;
         this.liveEventSink = liveEventSink;
+        this.sandboxId = (sandboxId != null && !sandboxId.isBlank()) ? sandboxId.trim() : null;
+    }
+
+    /**
+     * Forks a child {@link TurnExecutionContext} for a delegated or parallel sub-agent.
+     *
+     * <p>The child shares {@code requestId}, {@code sessionId}, {@code approvalPolicy},
+     * token rollup accumulators, {@code mediaParts}, {@code toolsUsed}, {@code modifiedFiles},
+     * {@code cancelled}, and {@code liveEventSink} with its parent, while maintaining its own
+     * isolated {@code sandboxId} and its own isolated {@code inLoopMediaParts} sliding window so
+     * concurrent sub-agents driving different sandboxes never mix screenshots or sandbox targets.
+     */
+    public TurnExecutionContext forkForSubAgent(String targetSandboxId) {
+        String effectiveSandbox = (targetSandboxId != null && !targetSandboxId.isBlank())
+                ? targetSandboxId.trim()
+                : this.sandboxId;
+        TurnExecutionContext child = new TurnExecutionContext(
+                this.requestId,
+                this.sessionId,
+                this.approvalPolicy,
+                this.promptTokens,
+                this.completionTokens,
+                this.totalTokens,
+                this.mediaParts,
+                this.toolsUsed,
+                this.modifiedFiles,
+                this.cancelled,
+                this.liveEventSink,
+                effectiveSandbox
+        );
+        child.lastDelegatedAgent = this.lastDelegatedAgent;
+        return child;
     }
 
     /**
@@ -225,6 +293,18 @@ public final class TurnExecutionContext {
 
     public void setLastDelegatedAgent(String lastDelegatedAgent) {
         this.lastDelegatedAgent = lastDelegatedAgent;
+    }
+
+    /**
+     * Returns the per-turn sandbox ID override if bound to this turn, or {@code null}.
+     */
+    public String getSandboxId() { return sandboxId; }
+
+    /**
+     * Sets the per-turn sandbox ID override for isolated multi-sandbox execution.
+     */
+    public void setSandboxId(String sandboxId) {
+        this.sandboxId = (sandboxId != null && !sandboxId.isBlank()) ? sandboxId.trim() : null;
     }
 
     public List<String> getToolsUsed() { return toolsUsed; }

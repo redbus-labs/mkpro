@@ -3,6 +3,10 @@ package com.mkpro.commands.impl;
 import com.mkpro.CentralMemory;
 import com.mkpro.commands.Command;
 import com.mkpro.core.MkProContext;
+import com.mkpro.infra.sandbox.SandboxManager;
+import com.mkpro.infra.sandbox.SandboxProfile;
+import com.mkpro.infra.sandbox.SandboxSecretBundle;
+import com.mkpro.infra.sandbox.SandboxType;
 import com.mkpro.infra.ssh.AuthType;
 import com.mkpro.infra.ssh.SshSandboxConfig;
 import com.mkpro.infra.ssh.SshSessionManager;
@@ -115,7 +119,10 @@ public class SshCommand implements Command {
             String username = args[2];
             String password = args.length > 3 ? args[3] : null;
             int port = 22;
-            String alias = "default";
+            String alias = SandboxManager.getInstance().getActiveSandboxId();
+            if ("local".equalsIgnoreCase(alias)) {
+                alias = "default";
+            }
 
             if (args.length > 4) {
                 try {
@@ -132,6 +139,21 @@ public class SshCommand implements Command {
             writer.flush();
             try {
                 var entry = sshManager.connect(host, port, username, password, null, null, null, AuthType.PASSWORD, alias, false, true);
+                // Keep SandboxRegistry in sync with /ssh connect
+                try {
+                    String safeId = SandboxProfile.sanitizeId(entry.getAlias());
+                    SandboxProfile profile = SandboxManager.getInstance().getRegistry().getProfile(safeId)
+                            .orElseGet(() -> new SandboxProfile(safeId, SandboxType.SSH_VM));
+                    profile.setType(SandboxType.SSH_VM);
+                    profile.setHost(entry.getHost());
+                    profile.setPort(entry.getPort());
+                    profile.setUsername(entry.getUsername());
+                    profile.setAuthType(AuthType.PASSWORD);
+                    SandboxSecretBundle secrets = (password != null && !password.isBlank())
+                            ? SandboxSecretBundle.ofPassword(password)
+                            : null;
+                    SandboxManager.getInstance().getRegistry().upsertProfile(profile, secrets);
+                } catch (Exception ignored) {}
                 writer.println(ANSI_GREEN + "Connected successfully to " + entry.getUsername() + "@" + entry.getHost() + ":" + entry.getPort() + " (alias='" + entry.getAlias() + "')" + ANSI_RESET);
             } catch (Exception e) {
                 writer.println(ANSI_RED + "Connection failed: " + e.getMessage() + ANSI_RESET);
@@ -142,7 +164,7 @@ public class SshCommand implements Command {
 
         // 5. /ssh disconnect [alias]
         if ("disconnect".equalsIgnoreCase(sub) || "close".equalsIgnoreCase(sub)) {
-            String alias = args.length > 1 ? args[1] : "default";
+            String alias = args.length > 1 ? args[1] : SandboxManager.getInstance().getActiveSandboxId();
             boolean disconnected = sshManager.disconnect(alias);
             if (disconnected) {
                 writer.println(ANSI_GREEN + "Session '" + alias + "' disconnected successfully." + ANSI_RESET);
@@ -163,7 +185,7 @@ public class SshCommand implements Command {
             String action = args[1].toLowerCase();
             String localPath = args[2];
             String remotePath = args[3];
-            String alias = args.length > 4 ? args[4] : "default";
+            String alias = args.length > 4 ? args[4] : SandboxManager.getInstance().getActiveSandboxId();
 
             writer.println(ANSI_BLUE + "SFTP " + action.toUpperCase() + " (" + alias + "): " + localPath + " <-> " + remotePath + ANSI_RESET);
             writer.flush();
@@ -188,8 +210,11 @@ public class SshCommand implements Command {
 
         // 7. Default: Direct command execution on active SSH session (/ssh <remote bash command>)
         String command = String.join(" ", args).trim();
+        String preferredAlias = SandboxManager.getInstance().getActiveSandboxId();
         String activeAlias = null;
-        if (sshManager.hasActiveSession("default")) {
+        if (sshManager.hasActiveSession(preferredAlias)) {
+            activeAlias = preferredAlias;
+        } else if (sshManager.hasActiveSession("default")) {
             activeAlias = "default";
         } else {
             for (var sess : sshManager.listSessions()) {

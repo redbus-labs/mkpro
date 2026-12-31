@@ -3052,6 +3052,7 @@
             { cmd: '/computer screenshot', desc: 'Capture annotated screenshot with coordinate grid' },
             { cmd: '/verify', desc: 'Toggle or run Self-Healing Auto-Verify Gate (/verify on|off|status|run)' },
             { cmd: '/verify run', desc: 'Manually run build/syntax verification on modified files' },
+            { cmd: '/sandbox', desc: 'Manage Multi-Sandbox Fleet (SSH VMs, Docker, Local) (/sandbox list|add|use|connect|exec|health)' },
             { cmd: '/ssh', desc: 'Manage persistent remote SSH sandbox sessions (/ssh status|connect|disconnect)' },
             { cmd: '/exec', desc: 'Execute shell or remote SSH sandbox command' },
             { cmd: '/session', desc: 'List, create, or switch named conversation sessions' },
@@ -7079,7 +7080,7 @@ loadSessionsList();
             loadSshConfig();
             hideSshBanner();
             overlay.classList.add('active');
-            checkSshStatus();
+            refreshSandboxFleet();
         }
 
         function closeSshModal() {
@@ -7098,211 +7099,343 @@ loadSessionsList();
             if (passphraseEl) passphraseEl.value = '';
         }
 
-        async function connectSsh() {
-            const host = document.getElementById('sshModalHost').value.trim();
-            const port = parseInt(document.getElementById('sshModalPort').value.trim(), 10) || 22;
-            const username = document.getElementById('sshModalUser').value.trim();
-            const authType = document.getElementById('sshModalAuthType').value;
-            const sessionAlias = document.getElementById('sshModalAlias').value.trim() || 'default';
+        let sandboxFleetCache = { active_sandbox: 'default', sandboxes: [] };
 
-            const passwordInput = document.getElementById('sshModalPassword');
-            const keyPathInput = document.getElementById('sshModalKeyPath');
-            const keyContentInput = document.getElementById('sshModalKeyContent');
-            const passphraseInput = document.getElementById('sshModalPassphrase');
+        function onSandboxFormTypeChange() {
+            const typeEl = document.getElementById('sandboxTypeSelect');
+            const isDocker = typeEl && typeEl.value === 'DOCKER';
+            const sshFields = document.getElementById('sandboxSshFields');
+            const dockerFields = document.getElementById('sandboxDockerFields');
+            if (sshFields) sshFields.style.display = isDocker ? 'none' : 'block';
+            if (dockerFields) dockerFields.style.display = isDocker ? 'block' : 'none';
+            if (!isDocker) onSshAuthTypeChange();
+        }
 
-            const password = passwordInput ? passwordInput.value : '';
-            const keyPath = keyPathInput ? keyPathInput.value.trim() : '';
-            const keyContent = keyContentInput ? keyContentInput.value : '';
-            const passphrase = passphraseInput ? passphraseInput.value : '';
+        function updateFleetQuickExecTargets(data) {
+            const sel = document.getElementById('fleetExecTargetSelect');
+            if (!sel || !data) return;
+            const prev = sel.value;
+            const active = data.active_sandbox || 'default';
+            const sandboxes = Array.isArray(data.sandboxes) ? data.sandboxes : [];
+            const tagSet = new Set();
+            sandboxes.forEach(s => (s.tags || []).forEach(t => { if (t) tagSet.add(t); }));
 
-            if (!host) {
-                showSshBanner('error', '⚠️ Host / IP address is required.');
+            let html = `<option value="">Active (${escapeHtml(active)})</option>`;
+            html += `<option value="all">all (${sandboxes.length} sandboxes)</option>`;
+            Array.from(tagSet).sort().forEach(t => {
+                html += `<option value="tag:${escapeHtml(t)}">tag:${escapeHtml(t)}</option>`;
+            });
+            sandboxes.forEach(s => {
+                html += `<option value="${escapeHtml(s.id)}">${escapeHtml(s.id)} (${escapeHtml(s.type)})</option>`;
+            });
+            sel.innerHTML = html;
+            if (prev && [...sel.options].some(o => o.value === prev)) {
+                sel.value = prev;
+            }
+        }
+
+        function renderSandboxFleetList(data) {
+            const listEl = document.getElementById('sandboxFleetList');
+            const activeBadge = document.getElementById('sandboxFleetActiveBadge');
+            const active = (data && data.active_sandbox) ? data.active_sandbox : 'default';
+            const sandboxes = (data && Array.isArray(data.sandboxes)) ? data.sandboxes : [];
+            if (activeBadge) activeBadge.textContent = 'Active: ' + active;
+            if (!listEl) return;
+
+            if (sandboxes.length === 0) {
+                listEl.innerHTML = '<div style="font-size:12px; opacity:0.7; padding:8px;">No sandboxes registered yet. Add an SSH VM or Docker sandbox below.</div>';
                 return;
             }
-            if (!username) {
-                showSshBanner('error', '⚠️ Username is required.');
-                return;
-            }
-            if (authType === 'PASSWORD' && !password) {
-                const isSaved = passwordInput && passwordInput.placeholder && passwordInput.placeholder.includes('Saved password');
-                if (!isSaved) {
-                    showSshBanner('error', '⚠️ Password is required for Password Authentication.');
-                    return;
+
+            listEl.innerHTML = sandboxes.map(s => {
+                const isActive = !!s.active || s.id === active;
+                const isConnected = !!s.connected;
+                const isLocal = String(s.id).toLowerCase() === 'local' || s.type === 'LOCAL';
+                const safeId = escapeHtml(s.id);
+                const endpoint = escapeHtml(s.endpoint || (s.type === 'DOCKER' ? (s.effectiveContainerName || s.containerName || '') : (s.host ? `${s.username ? s.username + '@' : ''}${s.host}:${s.port || 22}` : 'localhost')));
+                const tagsHtml = (s.tags || []).map(t => `<span style="font-size:10px; padding:1px 5px; border-radius:4px; background:rgba(99,102,241,0.14); margin-right:4px;">#${escapeHtml(t)}</span>`).join('');
+                const statusColor = isConnected ? 'var(--success, #10b981)' : 'var(--muted, #94a3b8)';
+                const statusLabel = isConnected ? 'CONNECTED' : 'DISCONNECTED';
+                const rowBorder = isActive ? '1px solid var(--accent, #2563eb)' : '1px solid rgba(128,128,128,0.22)';
+                const rowBg = isActive ? 'rgba(37,99,235,0.06)' : 'transparent';
+                return `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border-radius:8px; border:${rowBorder}; background:${rowBg}; margin-bottom:6px;">
+                        <div style="min-width:200px; flex:1;">
+                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px;">
+                                <span style="color:${statusColor}; font-weight:700;">●</span>
+                                <strong>${isActive ? '* ' : ''}${safeId}</strong>
+                                <span style="font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(128,128,128,0.16); font-family:'JetBrains Mono',monospace;">${escapeHtml(s.type || 'SSH_VM')}</span>
+                                <span style="font-size:10px; font-weight:600; color:${statusColor};">${statusLabel}</span>
+                                ${isActive ? '<span style="font-size:10px; padding:1px 5px; border-radius:4px; background:var(--accent, #2563eb); color:#fff;">ACTIVE</span>' : ''}
+                            </div>
+                            <div style="font-size:11px; opacity:0.8; font-family:'JetBrains Mono',monospace; margin-top:2px;">
+                                ${endpoint}${s.display ? ' • ' + escapeHtml(s.display) : ''}${s.defaultWorkdir ? ' • ' + escapeHtml(s.defaultWorkdir) : ''}
+                            </div>
+                            ${tagsHtml ? `<div style="margin-top:3px;">${tagsHtml}</div>` : ''}
+                        </div>
+                        <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                            ${!isActive ? `<button class="ssh-btn ssh-btn-cancel" style="padding:3px 7px; font-size:11px;" onclick="useSandboxFromFleet('${safeId}')">★ Use</button>` : ''}
+                            ${!isLocal ? (isConnected
+                                ? `<button class="ssh-btn ssh-btn-disconnect" style="padding:3px 7px; font-size:11px;" onclick="disconnectSandboxFromFleet('${safeId}')">Disconnect</button>`
+                                : `<button class="ssh-btn ssh-btn-connect" style="padding:3px 7px; font-size:11px;" onclick="connectSandboxFromFleet('${safeId}')">Connect</button>`) : ''}
+                            <button class="ssh-btn ssh-btn-cancel" style="padding:3px 7px; font-size:11px;" onclick="checkSandboxHealthFromFleet('${safeId}')" title="Probe latency & display">🩺 Health</button>
+                            <button class="ssh-btn ssh-btn-cancel" style="padding:3px 7px; font-size:11px;" onclick="openSandboxViewportFromFleet('${safeId}')" title="Open Live Viewport">🖥️ Viewport</button>
+                            ${!isLocal ? `<button class="ssh-btn ssh-btn-disconnect" style="padding:3px 7px; font-size:11px;" onclick="deleteSandboxFromFleet('${safeId}')" title="Delete sandbox profile">🗑️</button>` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function refreshSandboxFleet() {
+            try {
+                const res = await fetch('/api/sandboxes', { headers: computerApiHeaders(false) });
+                if (!res.ok) {
+                    return checkSshStatus();
                 }
+                const data = await res.json();
+                sandboxFleetCache = data;
+                const sandboxes = Array.isArray(data.sandboxes) ? data.sandboxes : [];
+                const anyRemoteConnected = sandboxes.some(s => s.connected && s.type !== 'LOCAL');
+                updateSshStatusIndicator(anyRemoteConnected);
+                renderSandboxFleetList(data);
+                updateFleetQuickExecTargets(data);
+                populateVmScreenSandboxSelect(data);
+                return data;
+            } catch (e) {
+                console.error('[Sandbox Fleet UI] refresh error:', e);
+                updateSshStatusIndicator(false);
             }
-            if (authType === 'KEY_FILE' && !keyPath) {
-                showSshBanner('error', '⚠️ Private key file path is required.');
-                return;
-            }
-            if (authType === 'KEY_CONTENT' && !keyContent) {
-                showSshBanner('error', '⚠️ Inline private key content is required.');
-                return;
-            }
+        }
 
-            const connectBtn = document.getElementById('sshConnectBtn');
-            if (connectBtn) {
-                connectBtn.disabled = true;
-                connectBtn.textContent = 'Connecting...';
-            }
-            showSshBanner('info', `⏳ Connecting to ${escapeHtml(username)}@${escapeHtml(host)}:${port}...`);
-
-            const autoConnectEl = document.getElementById('sshModalAutoConnect');
-            const autoConnect = autoConnectEl ? autoConnectEl.checked : false;
+        async function saveSandboxFromModal(connectNow = true) {
+            const type = (document.getElementById('sandboxTypeSelect')?.value || 'SSH_VM').toUpperCase();
+            const id = (document.getElementById('sshModalAlias')?.value || '').trim() || (type === 'DOCKER' ? 'docker-1' : 'default');
+            const display = (document.getElementById('sandboxModalDisplay')?.value || '').trim() || ':99';
+            const workdir = (document.getElementById('sandboxModalWorkdir')?.value || '').trim();
+            const tagsRaw = (document.getElementById('sandboxModalTags')?.value || '').trim();
+            const autoConnect = !!document.getElementById('sshModalAutoConnect')?.checked;
 
             const payload = {
-                host: host,
-                port: port,
-                username: username,
-                authType: authType,
-                sessionAlias: sessionAlias,
-                autoConnect: autoConnect
+                id,
+                type,
+                display,
+                defaultWorkdir: workdir,
+                tags: tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [],
+                autoConnect,
+                connect: !!connectNow
             };
 
-            if (authType === 'PASSWORD') payload.password = password;
-            if (authType === 'KEY_FILE') {
-                payload.privateKeyPath = keyPath;
+            if (type === 'DOCKER') {
+                payload.dockerImage = (document.getElementById('sandboxDockerImage')?.value || '').trim();
+                payload.containerName = (document.getElementById('sandboxDockerContainer')?.value || '').trim();
+            } else {
+                const host = (document.getElementById('sshModalHost')?.value || '').trim();
+                const port = parseInt((document.getElementById('sshModalPort')?.value || '22').trim(), 10) || 22;
+                const username = (document.getElementById('sshModalUser')?.value || '').trim();
+                const authType = document.getElementById('sshModalAuthType')?.value || 'PASSWORD';
+                const password = document.getElementById('sshModalPassword')?.value || '';
+                const keyPath = (document.getElementById('sshModalKeyPath')?.value || '').trim();
+                const keyContent = document.getElementById('sshModalKeyContent')?.value || '';
+                const passphrase = document.getElementById('sshModalPassphrase')?.value || '';
+
+                if (!host) { showSshBanner('error', '⚠️ Host / IP address is required for SSH VM.'); return; }
+                if (!username) { showSshBanner('error', '⚠️ Username is required for SSH VM.'); return; }
+                if (authType === 'KEY_FILE' && !keyPath) { showSshBanner('error', '⚠️ Private key path is required.'); return; }
+
+                payload.host = host;
+                payload.port = port;
+                payload.username = username;
+                payload.authType = authType;
+                if (password) payload.password = password;
+                if (keyPath) payload.privateKeyPath = keyPath;
+                if (keyContent) payload.private_key_content = keyContent;
                 if (passphrase) payload.passphrase = passphrase;
             }
-            if (authType === 'KEY_CONTENT') {
-                payload.privateKeyContent = keyContent;
-                if (passphrase) payload.passphrase = passphrase;
-            }
+
+            const btn = document.getElementById('sshConnectBtn');
+            if (btn) { btn.disabled = true; btn.textContent = connectNow ? 'Saving & Connecting...' : 'Saving...'; }
+            showSshBanner('info', `⏳ Saving ${escapeHtml(type)} sandbox '${escapeHtml(id)}'...`);
 
             try {
-                console.log('[Sandbox UI] Initiating connection payload:', { host, port, username, authType, sessionAlias });
-                const res = await fetch('/api/ssh/connect', {
+                const res = await fetch('/api/sandboxes', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: computerApiHeaders(true),
                     body: JSON.stringify(payload)
                 });
-                console.log('[Sandbox UI] Response status:', res.status, res.statusText);
-                const rawText = await res.text();
-                console.log('[Sandbox UI] Raw response body:', rawText);
-                let data;
-                try {
-                    data = rawText ? JSON.parse(rawText) : {};
-                } catch (err) {
-                    console.error('[Sandbox UI] JSON parse failed on text:', rawText, err);
-                    throw new Error(`Server returned status ${res.status} with non-JSON body: ${rawText.substring(0, 200)}`);
-                }
-                console.log('[Sandbox UI] Parsed response data:', data);
-
-                // Clear secrets from memory immediately
+                const data = await res.json();
                 clearSshSecrets();
-
-                if (res.ok && data.status === 'connected') {
-                    showSshBanner('success', `✓ Successfully connected to <strong>${escapeHtml(data.username)}@${escapeHtml(data.host)}:${data.port}</strong> (alias: <code>${escapeHtml(data.alias || sessionAlias)}</code>)`);
-                    saveSshConfigNonSensitive(host, port, username, authType, sessionAlias, keyPath, autoConnect);
-                    updateSshStatusIndicator(true);
-                    checkSshStatus();
+                if (!res.ok || data.status === 'error') {
+                    showSshBanner('error', `✕ Failed: ${escapeHtml(data.error || res.statusText)}`);
+                } else if (data.connect_error) {
+                    showSshBanner('info', `✓ Saved profile '${escapeHtml(id)}', but connect failed: ${escapeHtml(data.connect_error)}`);
                 } else {
-                    showSshBanner('error', `✕ Connection Failed: ${escapeHtml(data.error || 'Unknown SSH error')}`);
+                    showSshBanner('success', connectNow
+                        ? `✓ Saved & connected sandbox '${escapeHtml(id)}' (${escapeHtml(type)}).`
+                        : `✓ Saved sandbox profile '${escapeHtml(id)}' (${escapeHtml(type)}).`);
                 }
+                await refreshSandboxFleet();
             } catch (err) {
                 clearSshSecrets();
-                console.error('[Sandbox UI] Connection Exception:', err);
-                showSshBanner('error', `✕ Connection Error: ${escapeHtml(err.message)}`);
+                showSshBanner('error', `✕ Error: ${escapeHtml(err.message)}`);
             } finally {
-                if (connectBtn) {
-                    connectBtn.disabled = false;
-                    connectBtn.textContent = 'Connect';
-                }
+                if (btn) { btn.disabled = false; btn.textContent = 'Save & Connect'; }
             }
+        }
+
+        async function connectSsh() {
+            return saveSandboxFromModal(true);
         }
         const submitSshConnect = connectSsh;
 
-        async function disconnectSsh(alias) {
-            const effectiveAlias = alias || document.getElementById('sshModalAlias').value.trim() || 'default';
-            const disconnectBtn = document.getElementById('sshDisconnectBtn');
-            if (disconnectBtn) {
-                disconnectBtn.disabled = true;
-                disconnectBtn.textContent = 'Disconnecting...';
-            }
-
+        async function connectSandboxFromFleet(id) {
+            showSshBanner('info', `⏳ Connecting '${escapeHtml(id)}'...`);
             try {
-                console.log('[Sandbox UI] Disconnecting session alias:', effectiveAlias);
-                const res = await fetch('/api/ssh/disconnect', {
+                const res = await fetch('/api/sandboxes/' + encodeURIComponent(id) + '/connect', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ alias: effectiveAlias })
+                    headers: computerApiHeaders(true)
                 });
-                console.log('[Sandbox UI] Disconnect response status:', res.status, res.statusText);
-                const rawText = await res.text();
-                console.log('[Sandbox UI] Disconnect raw body:', rawText);
-                let data;
-                try {
-                    data = rawText ? JSON.parse(rawText) : {};
-                } catch (err) {
-                    console.error('[Sandbox UI] Disconnect JSON parse failed:', rawText, err);
-                    throw new Error(`Server returned status ${res.status} with non-JSON body: ${rawText.substring(0, 200)}`);
-                }
-                console.log('[Sandbox UI] Disconnect parsed data:', data);
-
-                if (data.status === 'disconnected') {
-                    showSshBanner('info', `Session <code>${escapeHtml(effectiveAlias)}</code> disconnected.`);
+                const data = await res.json();
+                if (!res.ok || data.status === 'error') {
+                    showSshBanner('error', `✕ Connect '${escapeHtml(id)}' failed: ${escapeHtml(data.error || res.statusText)}`);
                 } else {
-                    showSshBanner('info', `Session <code>${escapeHtml(effectiveAlias)}</code> is not active.`);
+                    showSshBanner('success', `✓ Connected '${escapeHtml(id)}'.`);
                 }
-                checkSshStatus();
-            } catch (err) {
-                console.error('[Sandbox UI] Disconnect Exception:', err);
-                showSshBanner('error', `Disconnect error: ${escapeHtml(err.message)}`);
-            } finally {
-                if (disconnectBtn) {
-                    disconnectBtn.disabled = false;
-                    disconnectBtn.textContent = 'Disconnect';
+                await refreshSandboxFleet();
+            } catch (e) {
+                showSshBanner('error', `✕ Connect error: ${escapeHtml(e.message)}`);
+            }
+        }
+
+        async function disconnectSandboxFromFleet(id) {
+            showSshBanner('info', `⏳ Disconnecting '${escapeHtml(id)}'...`);
+            try {
+                const res = await fetch('/api/sandboxes/' + encodeURIComponent(id) + '/disconnect', {
+                    method: 'POST',
+                    headers: computerApiHeaders(true)
+                });
+                const data = await res.json();
+                showSshBanner('info', `Sandbox '${escapeHtml(id)}': ${escapeHtml(data.status || 'disconnected')}.`);
+                await refreshSandboxFleet();
+            } catch (e) {
+                showSshBanner('error', `✕ Disconnect error: ${escapeHtml(e.message)}`);
+            }
+        }
+        const disconnectSsh = (alias) => disconnectSandboxFromFleet(alias || (document.getElementById('sshModalAlias')?.value || 'default'));
+
+        async function useSandboxFromFleet(id) {
+            try {
+                const res = await fetch('/api/sandboxes/' + encodeURIComponent(id) + '/use', {
+                    method: 'POST',
+                    headers: computerApiHeaders(true)
+                });
+                const data = await res.json();
+                if (!res.ok || data.status === 'error') {
+                    showSshBanner('error', `✕ Failed to switch active sandbox: ${escapeHtml(data.error || res.statusText)}`);
+                } else {
+                    showSshBanner('success', `★ Active default sandbox switched to '${escapeHtml(id)}'.`);
+                }
+                await refreshSandboxFleet();
+            } catch (e) {
+                showSshBanner('error', `✕ Switch error: ${escapeHtml(e.message)}`);
+            }
+        }
+
+        async function checkSandboxHealthFromFleet(id) {
+            showSshBanner('info', id ? `🩺 Probing '${escapeHtml(id)}'...` : '🩺 Probing all sandboxes...');
+            try {
+                const url = id ? ('/api/sandboxes/' + encodeURIComponent(id) + '/health') : '/api/sandboxes/health';
+                const res = await fetch(url, { headers: computerApiHeaders(false) });
+                const data = await res.json();
+                if (!res.ok || data.status === 'error') {
+                    showSshBanner('error', `Health check failed: ${escapeHtml(data.error || res.statusText)}`);
+                    return;
+                }
+                if (id) {
+                    const disp = data.display_ready ? 'Display READY' : 'Display OFF';
+                    showSshBanner(data.reachable ? 'success' : 'info',
+                        `🩺 ${escapeHtml(id)}: ${data.reachable ? 'REACHABLE' : 'UNREACHABLE'} (${data.latency_ms}ms) • ${disp} — ${escapeHtml(data.message || '')}`);
+                } else {
+                    const rows = (data.sandboxes || []).map(h =>
+                        `${h.sandbox_id}: ${h.reachable ? 'OK' : 'DOWN'} (${h.latency_ms}ms${h.display_ready ? ', X11' : ''})`
+                    ).join(' | ');
+                    showSshBanner('info', `🩺 Fleet Health: ${escapeHtml(rows || 'none')}`);
+                }
+            } catch (e) {
+                showSshBanner('error', `Health error: ${escapeHtml(e.message)}`);
+            }
+        }
+
+        async function deleteSandboxFromFleet(id) {
+            if (!confirm(`Delete sandbox profile '${id}' and its stored vault credentials?`)) return;
+            try {
+                const res = await fetch('/api/sandboxes/' + encodeURIComponent(id), {
+                    method: 'DELETE',
+                    headers: computerApiHeaders(true)
+                });
+                const data = await res.json();
+                if (!res.ok || data.status === 'error') {
+                    showSshBanner('error', `✕ Delete failed: ${escapeHtml(data.error || res.statusText)}`);
+                } else {
+                    showSshBanner('info', `🗑️ Deleted sandbox '${escapeHtml(id)}'.`);
+                }
+                await refreshSandboxFleet();
+            } catch (e) {
+                showSshBanner('error', `✕ Delete error: ${escapeHtml(e.message)}`);
+            }
+        }
+
+        function openSandboxViewportFromFleet(id) {
+            closeSshModal();
+            openVmScreenModal(id);
+        }
+
+        async function runFleetQuickExec() {
+            const targetSel = document.getElementById('fleetExecTargetSelect');
+            const cmdEl = document.getElementById('fleetExecCommandInput');
+            const outEl = document.getElementById('fleetExecOutput');
+            const target = targetSel ? targetSel.value.trim() : '';
+            const command = cmdEl ? cmdEl.value.trim() : '';
+            if (!command) {
+                showSshBanner('error', '⚠️ Enter a command to execute.');
+                return;
+            }
+            if (outEl) {
+                outEl.style.display = 'block';
+                outEl.textContent = `Running on ${target || 'active sandbox'}...`;
+            }
+            try {
+                const res = await fetch('/api/sandboxes/exec', {
+                    method: 'POST',
+                    headers: computerApiHeaders(true),
+                    body: JSON.stringify({ target: target || undefined, command, timeout_seconds: 30 })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    if (outEl) outEl.textContent = 'Error: ' + (data.error || res.statusText);
+                    return;
+                }
+                const results = data.results || {};
+                const blocks = Object.entries(results).map(([sid, r]) => {
+                    const hdr = `=== [${sid}] (${r.type || ''}) exit=${r.exit_code} ${r.duration_ms || 0}ms ===`;
+                    const body = [r.stdout, r.stderr ? '[stderr] ' + r.stderr : '', r.error ? '[error] ' + r.error : '']
+                        .filter(Boolean).join('\n');
+                    return hdr + '\n' + (body || '(no output)');
+                });
+                if (outEl) {
+                    outEl.style.display = 'block';
+                    outEl.textContent = blocks.length > 0 ? blocks.join('\n\n') : JSON.stringify(data, null, 2);
+                }
+            } catch (e) {
+                if (outEl) {
+                    outEl.style.display = 'block';
+                    outEl.textContent = 'Exec exception: ' + e.message;
                 }
             }
         }
 
         async function checkSshStatus() {
-            try {
-                console.log('[Sandbox UI] Checking SSH status via /api/ssh/status');
-                const res = await fetch('/api/ssh/status');
-                console.log('[Sandbox UI] Status response status:', res.status, res.statusText);
-                const rawText = await res.text();
-                let data;
-                try {
-                    data = rawText ? JSON.parse(rawText) : {};
-                } catch (err) {
-                    console.error('[Sandbox UI] Status JSON parse failed:', rawText, err);
-                    updateSshStatusIndicator(false);
-                    return;
-                }
-                if (!res.ok) {
-                    updateSshStatusIndicator(false);
-                    return;
-                }
-                const isConnected = !!data.connected;
-                updateSshStatusIndicator(isConnected);
-
-                const activeArea = document.getElementById('sshActiveSessionsArea');
-                const listEl = document.getElementById('sshActiveSessionsList');
-                const disconnectBtn = document.getElementById('sshDisconnectBtn');
-
-                if (data.sessions && data.sessions.length > 0) {
-                    if (activeArea) activeArea.style.display = 'block';
-                    if (disconnectBtn) disconnectBtn.style.display = 'inline-block';
-                    if (listEl) {
-                        listEl.innerHTML = data.sessions.map(s => `
-                            <div class="ssh-active-item">
-                                <div>
-                                    <span style="color:var(--success);font-weight:600;">●</span>
-                                    <strong>${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</strong>
-                                    <span style="opacity:0.7;">(alias: <code>${escapeHtml(s.alias)}</code>)</span>
-                                </div>
-                                <button onclick="disconnectSsh('${escapeHtml(s.alias)}')" style="background:var(--danger);color:white;border:none;padding:2px 8px;border-radius:4px;cursor:pointer;font-size:11px;font-family:inherit;">✕ Terminate</button>
-                            </div>
-                        `).join('');
-                    }
-                } else {
-                    if (activeArea) activeArea.style.display = 'none';
-                    if (disconnectBtn) disconnectBtn.style.display = 'none';
-                }
-            } catch (e) {
-                console.error('[Sandbox UI] checkSshStatus error:', e);
-                updateSshStatusIndicator(false);
-            }
+            return refreshSandboxFleet();
         }
         const fetchSshStatus = checkSshStatus;
 
@@ -7892,8 +8025,40 @@ loadSessionsList();
         }
 
         function getVmScreenAlias() {
+            const sel = document.getElementById('vmScreenSandboxSelect');
+            if (sel && sel.value && sel.value.trim()) return sel.value.trim();
             const el = document.getElementById('vmScreenAliasInput');
-            return (el && el.value.trim()) ? el.value.trim() : 'default';
+            return (el && el.value.trim()) ? el.value.trim() : (sandboxFleetCache.active_sandbox || 'default');
+        }
+
+        function populateVmScreenSandboxSelect(data, preferredId = null) {
+            const sel = document.getElementById('vmScreenSandboxSelect');
+            if (!sel) return;
+            const sandboxes = (data && Array.isArray(data.sandboxes)) ? data.sandboxes : [];
+            const active = (data && data.active_sandbox) ? data.active_sandbox : 'default';
+            const prev = preferredId || sel.value || active;
+            const ids = sandboxes.map(s => s.id);
+            if (!ids.includes(active)) {
+                sandboxes.unshift({ id: active, type: 'SSH_VM', connected: false, active: true });
+            }
+            sel.innerHTML = sandboxes.map(s => {
+                const star = (s.active || s.id === active) ? '★ ' : '';
+                const dot = s.connected ? '●' : '○';
+                return `<option value="${escapeHtml(s.id)}">${star}${dot} ${escapeHtml(s.id)} (${escapeHtml(s.type || 'SSH_VM')})</option>`;
+            }).join('');
+            if (prev && [...sel.options].some(o => o.value === prev)) {
+                sel.value = prev;
+            } else if ([...sel.options].some(o => o.value === active)) {
+                sel.value = active;
+            }
+        }
+
+        function onVmScreenSandboxChange() {
+            const img = document.getElementById('vmScreenImage');
+            const emptyEl = document.getElementById('vmScreenEmptyState');
+            if (img) { img.style.display = 'none'; img.src = ''; }
+            if (emptyEl) emptyEl.style.display = 'block';
+            refreshVmScreenStatus(false);
         }
 
         function showVmScreenBanner(msg, type = 'info') {
@@ -7998,6 +8163,10 @@ loadSessionsList();
 
         function handleComputerFrameWsEvent(msg) {
             if (!msg) return;
+            const selectedSandbox = getVmScreenAlias();
+            if (msg.sandbox_id && selectedSandbox && msg.sandbox_id !== selectedSandbox) {
+                return; // Filter out WebSocket frames belonging to a different sandbox
+            }
             const img = document.getElementById('vmScreenImage');
             const emptyEl = document.getElementById('vmScreenEmptyState');
             const metaEl = document.getElementById('vmScreenActionMeta');
@@ -8007,8 +8176,9 @@ loadSessionsList();
                 if (emptyEl) emptyEl.style.display = 'none';
             }
             if (metaEl && msg.action) {
+                const sbPrefix = msg.sandbox_id ? `[${msg.sandbox_id}] ` : '';
                 const diffPart = (msg.diff_percent !== undefined && msg.diff_percent !== null) ? ` • diff ${msg.diff_percent}%` : '';
-                metaEl.textContent = `Live: ${msg.action}${diffPart}`;
+                metaEl.textContent = `Live ${sbPrefix}: ${msg.action}${diffPart}`;
             }
             if (msg.mode) {
                 updateVmScreenUiFromResponse({ mode: msg.mode, backend: msg.backend, width: Number(msg.width) || 0, height: Number(msg.height) || 0 });
@@ -8081,8 +8251,8 @@ loadSessionsList();
 
         async function refreshVmScreenStatus(silent = false) {
             try {
-                const alias = getVmScreenAlias();
-                const resp = await fetch('/api/computer/status?alias=' + encodeURIComponent(alias), {
+                const sandbox = getVmScreenAlias();
+                const resp = await fetch('/api/computer/status?sandbox=' + encodeURIComponent(sandbox) + '&alias=' + encodeURIComponent(sandbox), {
                     headers: computerApiHeaders(false)
                 });
                 if (!resp.ok) return;
@@ -8093,11 +8263,21 @@ loadSessionsList();
             }
         }
 
-        function openVmScreenModal() {
+        async function openVmScreenModal(preferredSandboxId = null) {
             const overlay = document.getElementById('vmScreenModalOverlay');
             if (!overlay) return;
             overlay.classList.add('active');
             showVmScreenBanner('', 'info');
+            try {
+                const res = await fetch('/api/sandboxes', { headers: computerApiHeaders(false) });
+                if (res.ok) {
+                    const fleetData = await res.json();
+                    sandboxFleetCache = fleetData;
+                    populateVmScreenSandboxSelect(fleetData, preferredSandboxId);
+                }
+            } catch (e) {
+                console.debug('[Viewport] Could not load sandbox switcher list:', e);
+            }
             refreshVmScreenStatus(true);
             if (vmScreenPollTimer) clearInterval(vmScreenPollTimer);
             vmScreenPollTimer = setInterval(() => {
@@ -8117,15 +8297,15 @@ loadSessionsList();
         }
 
         async function initVmDesktopFromUi() {
-            const alias = getVmScreenAlias();
+            const sandbox = getVmScreenAlias();
             const modeSel = document.getElementById('vmScreenModeSelect');
             const backend = (modeSel && modeSel.value === 'docker') ? 'docker' : 'ssh';
-            showVmScreenBanner(backend === 'docker' ? 'Initializing Docker Desktop container...' : `Initializing Xvfb (:99) + Openbox on SSH alias '${alias}'...`, 'info');
+            showVmScreenBanner(backend === 'docker' ? 'Initializing Docker Desktop container...' : `Initializing Xvfb (:99) + Openbox on sandbox '${sandbox}'...`, 'info');
             try {
                 const resp = await fetch('/api/computer/init', {
                     method: 'POST',
                     headers: computerApiHeaders(true),
-                    body: JSON.stringify({ alias, backend })
+                    body: JSON.stringify({ sandbox, alias: sandbox, backend })
                 });
                 const data = await resp.json();
                 updateVmScreenUiFromResponse(data);
@@ -8140,13 +8320,13 @@ loadSessionsList();
         }
 
         async function captureVmScreenFromUi() {
-            const alias = getVmScreenAlias();
+            const sandbox = getVmScreenAlias();
             showVmScreenBanner('Capturing annotated screenshot...', 'info');
             try {
                 const resp = await fetch('/api/computer/screenshot', {
                     method: 'POST',
                     headers: computerApiHeaders(true),
-                    body: JSON.stringify({ alias })
+                    body: JSON.stringify({ sandbox, alias: sandbox })
                 });
                 const data = await resp.json();
                 updateVmScreenUiFromResponse(data);
@@ -8193,13 +8373,13 @@ loadSessionsList();
         }
 
         async function inspectVmUiFromUi() {
-            const alias = getVmScreenAlias();
+            const sandbox = getVmScreenAlias();
             showVmScreenBanner('🔍 Inspecting desktop Accessibility Tree (Desktop SoM)...', 'info');
             try {
                 const resp = await fetch('/api/computer/inspect', {
                     method: 'POST',
                     headers: computerApiHeaders(true),
-                    body: JSON.stringify({ alias })
+                    body: JSON.stringify({ sandbox, alias: sandbox })
                 });
                 const data = await resp.json();
                 updateVmScreenUiFromResponse(data);
@@ -8286,8 +8466,8 @@ loadSessionsList();
         }
 
         async function executeVmScreenAction(payload) {
-            const alias = getVmScreenAlias();
-            const body = Object.assign({ alias }, payload);
+            const sandbox = getVmScreenAlias();
+            const body = Object.assign({ sandbox, alias: sandbox }, payload);
             try {
                 const resp = await fetch('/api/computer/action', {
                     method: 'POST',
@@ -8399,95 +8579,161 @@ loadSessionsList();
 
     </script>
 
-        <!-- Sandbox Connection Modal (Academic Dialog) -->
+        <!-- Multi-Sandbox Fleet Manager Modal (Academic Dialog) -->
         <div id="sshModalOverlay" class="ssh-modal-overlay" onclick="if(event.target===this) closeSshModal()">
-            <div class="ssh-modal-card">
+            <div class="ssh-modal-card" style="max-width:740px; width:94vw; max-height:90vh;">
                 <div class="ssh-modal-header">
                     <div>
-                        <h3 style="margin:0; font-size:14px; font-weight:600; display:flex; align-items:center; gap:6px; font-family:'Newsreader',Georgia,serif; letter-spacing:-0.01em;"><span>📦 Sandbox Environment (Remote Ubuntu)</span></h3>
-                        <p style="margin: 3px 0 0 0; font-size: 11px; color: var(--muted); font-family:'JetBrains Mono',monospace;">Connect to a remote sandboxed machine to run commands and execute code safely.</p>
+                        <h3 style="margin:0; font-size:14px; font-weight:600; display:flex; align-items:center; gap:8px; font-family:'Newsreader',Georgia,serif; letter-spacing:-0.01em;">
+                            <span>📦 Multi-Sandbox Fleet Manager</span>
+                            <span id="sandboxFleetActiveBadge" class="mc-scope-badge project" style="font-size:10px; padding:2px 7px;">Active: default</span>
+                        </h3>
+                        <p style="margin: 3px 0 0 0; font-size: 11px; color: var(--muted); font-family:'JetBrains Mono',monospace;">Manage SSH VMs, Docker Desktop containers, and Local sandboxes with encrypted vault credentials.</p>
                     </div>
                     <button class="ssh-modal-close-btn" onclick="closeSshModal()" title="Close (Esc)">✕</button>
                 </div>
-                <div class="ssh-modal-body">
+                <div class="ssh-modal-body" style="max-height:70vh; overflow-y:auto;">
                     <div class="ssh-status-banner" id="sshModalStatusBanner"></div>
 
-                    <div id="sshActiveSessionsArea" style="display:none;" class="ssh-active-sessions">
+                    <!-- Registered Fleet List -->
+                    <div class="ssh-active-sessions" style="display:block; margin-bottom:12px;">
                         <div class="ssh-active-header">
-                            <span>Active Sandbox Sessions</span>
-                            <button onclick="checkSshStatus()" style="background:none;border:none;color:var(--accent);cursor:pointer;font-family:inherit;font-size:11px;">🔄 Refresh</button>
+                            <span>Managed Sandboxes</span>
+                            <div style="display:flex; gap:8px;">
+                                <button onclick="checkSandboxHealthFromFleet()" style="background:none;border:none;color:var(--accent);cursor:pointer;font-family:inherit;font-size:11px;">🩺 Check All Health</button>
+                                <button onclick="refreshSandboxFleet()" style="background:none;border:none;color:var(--accent);cursor:pointer;font-family:inherit;font-size:11px;">🔄 Refresh</button>
+                            </div>
                         </div>
-                        <div id="sshActiveSessionsList"></div>
+                        <div id="sandboxFleetList" style="margin-top:6px;"></div>
                     </div>
 
-                    <div class="ssh-form-row row-split">
-                        <div style="flex: 2;">
-                            <label class="ssh-form-label" for="sshModalHost">Host / IP <span class="req">*</span></label>
-                            <input type="text" id="sshModalHost" class="ssh-form-input" placeholder="e.g. 192.168.1.100 or ubuntu.example.com" autocomplete="off" />
+                    <!-- Add / Update Sandbox Form -->
+                    <details open style="border:1px solid rgba(128,128,128,0.22); border-radius:8px; padding:10px 12px; margin-bottom:12px;">
+                        <summary style="cursor:pointer; font-size:12px; font-weight:600; margin-bottom:8px;">➕ Add / Update Sandbox Profile</summary>
+
+                        <div class="ssh-form-row row-split">
+                            <div style="flex: 1;">
+                                <label class="ssh-form-label" for="sandboxTypeSelect">Sandbox Type</label>
+                                <select id="sandboxTypeSelect" class="ssh-form-select" onchange="onSandboxFormTypeChange()">
+                                    <option value="SSH_VM">SSH VM (Remote Linux/Ubuntu)</option>
+                                    <option value="DOCKER">Docker Container (X11 Desktop)</option>
+                                </select>
+                            </div>
+                            <div style="flex: 1;">
+                                <label class="ssh-form-label" for="sshModalAlias">Sandbox ID <span class="req">*</span></label>
+                                <input type="text" id="sshModalAlias" class="ssh-form-input" value="default" placeholder="e.g. prod-vm, qa-docker" autocomplete="off" />
+                            </div>
                         </div>
-                        <div style="flex: 1;">
-                            <label class="ssh-form-label" for="sshModalPort">Port <span class="req">*</span></label>
-                            <input type="number" id="sshModalPort" class="ssh-form-input" value="22" autocomplete="off" />
+
+                        <!-- SSH VM Fields -->
+                        <div id="sandboxSshFields">
+                            <div class="ssh-form-row row-split">
+                                <div style="flex: 2;">
+                                    <label class="ssh-form-label" for="sshModalHost">Host / IP <span class="req">*</span></label>
+                                    <input type="text" id="sshModalHost" class="ssh-form-input" placeholder="e.g. 192.168.1.100 or ubuntu.example.com" autocomplete="off" />
+                                </div>
+                                <div style="flex: 1;">
+                                    <label class="ssh-form-label" for="sshModalPort">Port <span class="req">*</span></label>
+                                    <input type="number" id="sshModalPort" class="ssh-form-input" value="22" autocomplete="off" />
+                                </div>
+                            </div>
+
+                            <div class="ssh-form-row row-split">
+                                <div style="flex: 1;">
+                                    <label class="ssh-form-label" for="sshModalUser">Username <span class="req">*</span></label>
+                                    <input type="text" id="sshModalUser" class="ssh-form-input" placeholder="e.g. ubuntu or root" autocomplete="off" />
+                                </div>
+                                <div style="flex: 1;">
+                                    <label class="ssh-form-label" for="sshModalAuthType">Authentication Method</label>
+                                    <select id="sshModalAuthType" class="ssh-form-select" onchange="onSshAuthTypeChange()">
+                                        <option value="PASSWORD">Password</option>
+                                        <option value="KEY_FILE">Private Key File Path</option>
+                                        <option value="KEY_CONTENT">Inline Private Key</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="ssh-form-row" id="sshRowPassword">
+                                <label class="ssh-form-label" for="sshModalPassword">Password</label>
+                                <input type="password" id="sshModalPassword" class="ssh-form-input" placeholder="Stored encrypted in sandbox_vault" autocomplete="new-password" spellcheck="false" />
+                            </div>
+
+                            <div class="ssh-form-row" id="sshRowKeyPath" style="display:none;">
+                                <label class="ssh-form-label" for="sshModalKeyPath">Private Key Path <span class="req">*</span></label>
+                                <input type="text" id="sshModalKeyPath" class="ssh-form-input" placeholder="e.g. ~/.ssh/id_rsa or /home/ubuntu/.ssh/id_ed25519" autocomplete="off" />
+                            </div>
+
+                            <div class="ssh-form-row" id="sshRowKeyContent" style="display:none;">
+                                <label class="ssh-form-label" for="sshModalKeyContent">Inline Private Key PEM/OpenSSH <span class="req">*</span></label>
+                                <textarea id="sshModalKeyContent" class="ssh-form-textarea" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----" autocomplete="new-password" spellcheck="false" rows="4"></textarea>
+                            </div>
+
+                            <div class="ssh-form-row" id="sshRowPassphrase" style="display:none;">
+                                <label class="ssh-form-label" for="sshModalPassphrase">Key Passphrase <span style="font-weight:normal;opacity:0.7;">(optional)</span></label>
+                                <input type="password" id="sshModalPassphrase" class="ssh-form-input" placeholder="Passphrase for encrypted private key" autocomplete="new-password" />
+                            </div>
                         </div>
-                    </div>
 
-                    <div class="ssh-form-row row-split">
-                        <div style="flex: 1;">
-                            <label class="ssh-form-label" for="sshModalUser">Username <span class="req">*</span></label>
-                            <input type="text" id="sshModalUser" class="ssh-form-input" placeholder="e.g. ubuntu or root" autocomplete="off" />
+                        <!-- Docker Fields -->
+                        <div id="sandboxDockerFields" style="display:none;">
+                            <div class="ssh-form-row row-split">
+                                <div style="flex: 1;">
+                                    <label class="ssh-form-label" for="sandboxDockerImage">Docker Image</label>
+                                    <input type="text" id="sandboxDockerImage" class="ssh-form-input" placeholder="e.g. dorowu/ubuntu-desktop-lxde-vnc" autocomplete="off" />
+                                </div>
+                                <div style="flex: 1;">
+                                    <label class="ssh-form-label" for="sandboxDockerContainer">Container Name</label>
+                                    <input type="text" id="sandboxDockerContainer" class="ssh-form-input" placeholder="e.g. mkpro-gui-1 (optional)" autocomplete="off" />
+                                </div>
+                            </div>
                         </div>
-                        <div style="flex: 1;">
-                            <label class="ssh-form-label" for="sshModalAlias">Session Alias</label>
-                            <input type="text" id="sshModalAlias" class="ssh-form-input" value="default" autocomplete="off" />
+
+                        <!-- Shared Display / Workdir / Tags -->
+                        <div class="ssh-form-row row-split">
+                            <div style="flex: 1;">
+                                <label class="ssh-form-label" for="sandboxModalDisplay">X11 Display</label>
+                                <input type="text" id="sandboxModalDisplay" class="ssh-form-input" value=":99" placeholder=":99" autocomplete="off" />
+                            </div>
+                            <div style="flex: 2;">
+                                <label class="ssh-form-label" for="sandboxModalWorkdir">Default Workdir</label>
+                                <input type="text" id="sandboxModalWorkdir" class="ssh-form-input" placeholder="e.g. /opt/app (optional)" autocomplete="off" />
+                            </div>
+                            <div style="flex: 2;">
+                                <label class="ssh-form-label" for="sandboxModalTags">Tags (comma-separated)</label>
+                                <input type="text" id="sandboxModalTags" class="ssh-form-input" placeholder="e.g. staging,web,gpu" autocomplete="off" />
+                            </div>
                         </div>
-                    </div>
 
-                    <div class="ssh-form-row">
-                        <label class="ssh-form-label" for="sshModalAuthType">Authentication Method</label>
-                        <select id="sshModalAuthType" class="ssh-form-select" onchange="onSshAuthTypeChange()">
-                            <option value="PASSWORD">Password</option>
-                            <option value="KEY_FILE">Private Key File Path</option>
-                            <option value="KEY_CONTENT">Inline Private Key</option>
-                        </select>
-                    </div>
+                        <div class="ssh-form-row" style="margin-top: 8px; margin-bottom: 2px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px; user-select:none;">
+                                <input type="checkbox" id="sshModalAutoConnect" style="cursor:pointer; width:15px; height:15px; accent-color:var(--accent);" />
+                                <span style="font-family:'Newsreader',Georgia,serif; font-size:13px; font-weight:500;">Auto-connect on startup</span>
+                            </label>
+                            <div style="display:flex; gap:6px;">
+                                <button class="ssh-btn ssh-btn-cancel" type="button" onclick="saveSandboxFromModal(false)">Save Profile</button>
+                                <button class="ssh-btn ssh-btn-connect" id="sshConnectBtn" type="button" onclick="saveSandboxFromModal(true)">Save &amp; Connect</button>
+                            </div>
+                        </div>
+                    </details>
 
-                    <!-- Password Auth Row -->
-                    <div class="ssh-form-row" id="sshRowPassword">
-                        <label class="ssh-form-label" for="sshModalPassword">Password <span class="req">*</span></label>
-                        <input type="password" id="sshModalPassword" class="ssh-form-input" placeholder="Enter remote Sandbox password" autocomplete="new-password" spellcheck="false" />
-                    </div>
-
-                    <!-- Key File Path Row -->
-                    <div class="ssh-form-row" id="sshRowKeyPath" style="display:none;">
-                        <label class="ssh-form-label" for="sshModalKeyPath">Private Key Path <span class="req">*</span></label>
-                        <input type="text" id="sshModalKeyPath" class="ssh-form-input" placeholder="e.g. ~/.ssh/id_rsa or /home/ubuntu/.ssh/id_ed25519" autocomplete="off" />
-                    </div>
-
-                    <!-- Inline Key Content Row -->
-                    <div class="ssh-form-row" id="sshRowKeyContent" style="display:none;">
-                        <label class="ssh-form-label" for="sshModalKeyContent">Inline Private Key PEM/OpenSSH <span class="req">*</span></label>
-                        <textarea id="sshModalKeyContent" class="ssh-form-textarea" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----" autocomplete="new-password" spellcheck="false" rows="5"></textarea>
-                    </div>
-
-                    <!-- Passphrase Row (for encrypted keys) -->
-                    <div class="ssh-form-row" id="sshRowPassphrase" style="display:none;">
-                        <label class="ssh-form-label" for="sshModalPassphrase">Key Passphrase <span style="font-weight:normal;opacity:0.7;">(optional)</span></label>
-                        <input type="password" id="sshModalPassphrase" class="ssh-form-input" placeholder="Passphrase for private key (if encrypted)" autocomplete="new-password" />
-                    </div>
-
-                    <!-- Auto-Connect on Startup Option -->
-                    <div class="ssh-form-row" style="margin-top: 10px; margin-bottom: 2px;">
-                        <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px; user-select:none;">
-                            <input type="checkbox" id="sshModalAutoConnect" style="cursor:pointer; width:15px; height:15px; accent-color:var(--accent);" />
-                            <span style="font-family:'Newsreader',Georgia,serif; font-size:13px; font-weight:500;">Auto-connect on startup</span>
-                        </label>
+                    <!-- Fleet Quick-Exec Section -->
+                    <div style="border:1px solid rgba(128,128,128,0.22); border-radius:8px; padding:10px 12px;">
+                        <div style="font-size:12px; font-weight:600; margin-bottom:8px;">⚡ Fleet Quick-Exec</div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                            <select id="fleetExecTargetSelect" class="ssh-form-select" style="width:180px; flex-shrink:0;" title="Target sandbox, all, or tag:<tag>">
+                                <option value="">Active (default)</option>
+                                <option value="all">all</option>
+                            </select>
+                            <input type="text" id="fleetExecCommandInput" class="ssh-form-input" style="flex:1; min-width:200px;" placeholder="e.g. uname -a && uptime" onkeydown="if(event.key==='Enter') runFleetQuickExec()" />
+                            <button class="ssh-btn ssh-btn-connect" type="button" onclick="runFleetQuickExec()">▶ Run</button>
+                        </div>
+                        <pre id="fleetExecOutput" style="display:none; margin-top:8px; padding:8px 10px; border-radius:6px; background:#0d1117; color:#e2e8f0; font-family:'JetBrains Mono',monospace; font-size:11px; max-height:180px; overflow:auto; white-space:pre-wrap;"></pre>
                     </div>
                 </div>
                 <div class="ssh-modal-footer">
                     <button class="ssh-btn ssh-btn-disconnect" id="sshDisconnectBtn" onclick="disconnectSsh()" style="display:none;">Disconnect</button>
                     <div class="ssh-footer-actions" style="margin-left:auto;">
-                        <button class="ssh-btn ssh-btn-cancel" onclick="closeSshModal()">Cancel</button>
-                        <button class="ssh-btn ssh-btn-connect" id="sshConnectBtn" onclick="connectSsh()">Connect</button>
+                        <button class="ssh-btn ssh-btn-cancel" onclick="closeSshModal()">Close</button>
                     </div>
                 </div>
             </div>
@@ -8717,7 +8963,9 @@ loadSessionsList();
                     <span id="vmScreenHoverCoords" style="font-family:'JetBrains Mono',monospace; font-size:11px; opacity:0.75;">norm: (500, 500)</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <input type="text" id="vmScreenAliasInput" class="mc-input" value="default" placeholder="SSH alias" title="SSH Session Alias" style="width:86px; padding:4px 8px; font-size:11px;" />
+                    <select id="vmScreenSandboxSelect" class="mc-select" onchange="onVmScreenSandboxChange()" style="padding:4px 8px; font-size:11px; min-width:130px;" title="Target Sandbox">
+                        <option value="default">default (SSH_VM)</option>
+                    </select>
                     <select id="vmScreenModeSelect" class="mc-select" onchange="switchVmScreenMode(this.value)" style="padding:4px 8px; font-size:11px;" title="Execution Target Mode">
                         <option value="vm">VM_ONLY (SSH :99)</option>
                         <option value="docker">DOCKER Desktop</option>

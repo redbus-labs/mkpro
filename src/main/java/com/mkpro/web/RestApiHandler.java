@@ -121,6 +121,8 @@ class RestApiHandler {
                 handleSshDisconnectApi(exchange); return true;
             case "/api/ssh/status":
                 handleSshStatusApi(exchange); return true;
+            case "/api/sandboxes":
+                handleSandboxesApi(exchange, path); return true;
             case "/api/computer/status":
             case "/api/computer/init":
             case "/api/computer/screenshot":
@@ -176,6 +178,8 @@ class RestApiHandler {
                     serveFileRawApi(exchange); return true;
                 } else if (path.startsWith("/api/history")) {
                     handleHistoryApi(exchange); return true;
+                } else if (path.startsWith("/api/sandboxes/")) {
+                    handleSandboxesApi(exchange, path); return true;
                 } else if (path.startsWith("/api/computer")) {
                     handleComputerApi(exchange, path, exchange.getRequestMethod()); return true;
                 }
@@ -1540,6 +1544,39 @@ class RestApiHandler {
             com.mkpro.infra.ssh.SshSessionManager mgr = com.mkpro.infra.ssh.SshSessionManager.getInstance();
             var entry = mgr.connect(host, port, username, password, privateKeyPath, privateKeyContent, passphrase, authType, sessionAlias);
 
+            // Sync legacy SSH modal connection into SandboxRegistry + encrypted sandbox_vault
+            try {
+                String safeId = com.mkpro.infra.sandbox.SandboxProfile.sanitizeId(entry.getAlias());
+                if (!"local".equalsIgnoreCase(safeId)) {
+                    com.mkpro.infra.sandbox.SandboxManager sbMgr = resolveSandboxManager();
+                    com.mkpro.infra.sandbox.SandboxRegistry reg = sbMgr.getRegistry();
+                    com.mkpro.CentralMemory cm = resolveCm();
+                    if (cm != null) {
+                        reg.setCentralMemory(cm);
+                    }
+                    com.mkpro.infra.sandbox.SandboxProfile profile = reg.getProfile(safeId)
+                            .filter(p -> p.getType() == com.mkpro.infra.sandbox.SandboxType.SSH_VM)
+                            .orElseGet(() -> new com.mkpro.infra.sandbox.SandboxProfile(safeId, com.mkpro.infra.sandbox.SandboxType.SSH_VM));
+                    profile.setHost(host);
+                    profile.setPort(port);
+                    profile.setUsername(username);
+                    profile.setAuthType(authType);
+                    if (privateKeyPath != null && !privateKeyPath.isBlank()) {
+                        profile.setPrivateKeyPath(privateKeyPath);
+                    }
+                    if (req.has("autoConnect")) {
+                        profile.setAutoConnect(req.get("autoConnect").asBoolean(false));
+                    }
+                    com.mkpro.infra.sandbox.SandboxSecretBundle secrets = new com.mkpro.infra.sandbox.SandboxSecretBundle(
+                            password, passphrase, privateKeyContent
+                    );
+                    reg.upsertProfile(profile, secrets.isEmpty() ? null : secrets);
+                    sbMgr.evictRuntime(safeId);
+                }
+            } catch (Exception syncEx) {
+                logger.debug("[RestApiHandler] SandboxRegistry sync skipped: " + syncEx.getMessage());
+            }
+
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("status", "connected");
             resp.put("alias", entry.getAlias());
@@ -1781,6 +1818,471 @@ class RestApiHandler {
         try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
     }
 
+    /**
+     * Enforces CSRF / Origin / Bearer-token protection consistently across
+     * {@code /api/computer/*} and {@code /api/sandboxes/*}.
+     *
+     * @return {@code true} if the request is authorized; {@code false} after sending HTTP 403.
+     */
+    private boolean authorizeComputerRequest(HttpExchange exchange) throws IOException {
+        String method = exchange.getRequestMethod();
+        if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) || "DELETE".equalsIgnoreCase(method)) {
+            Optional<String> authErr = checkComputerMutationSecurity(exchange);
+            if (authErr.isPresent()) {
+                sendComputerJsonResponse(exchange, 403, Map.of("status", "error", "error", authErr.get()));
+                return false;
+            }
+            return true;
+        }
+        String origin = exchange.getRequestHeaders() != null ? exchange.getRequestHeaders().getFirst("Origin") : null;
+        String host = exchange.getRequestHeaders() != null ? exchange.getRequestHeaders().getFirst("Host") : null;
+        int port = webChatServer != null ? webChatServer.getHttpPort() : -1;
+        if (isCrossSiteOrigin(origin, host, port)) {
+            sendComputerJsonResponse(exchange, 403, Map.of("status", "error", "error", "Forbidden: cross-site Origin rejected"));
+            return false;
+        }
+        return true;
+    }
+
+    private com.mkpro.infra.sandbox.SandboxManager resolveSandboxManager() {
+        return webChatServer != null
+                ? webChatServer.getSandboxManager()
+                : com.mkpro.infra.sandbox.SandboxManager.getInstance();
+    }
+
+    private static String firstJsonText(JsonNode node, String... keys) {
+        if (node == null || node.isNull()) return null;
+        for (String key : keys) {
+            if (node.has(key) && !node.get(key).isNull()) {
+                String v = node.get(key).asText("").trim();
+                if (!v.isEmpty()) return v;
+            }
+        }
+        return null;
+    }
+
+    private static List<String> parseTagsJson(JsonNode node) {
+        if (node == null || node.isNull()) return List.of();
+        List<String> tags = new ArrayList<>();
+        if (node.isArray()) {
+            for (JsonNode item : node) {
+                String t = item != null ? item.asText("").trim() : "";
+                if (!t.isEmpty()) tags.add(t);
+            }
+            return tags;
+        }
+        String raw = node.asText("").trim();
+        if (!raw.isEmpty()) {
+            for (String part : raw.split(",")) {
+                String t = part.trim();
+                if (!t.isEmpty()) tags.add(t);
+            }
+        }
+        return tags;
+    }
+
+    private Map<String, Object> buildSafeSandboxDto(
+            com.mkpro.infra.sandbox.SandboxProfile profile,
+            com.mkpro.infra.sandbox.SandboxManager sbMgr,
+            com.mkpro.CentralMemory cm
+    ) {
+        Map<String, Object> dto = new LinkedHashMap<>(profile.toSafeMap());
+        String id = profile.getId();
+        boolean connected = sbMgr.isConnected(id);
+        boolean active = id.equals(sbMgr.getActiveSandboxId());
+        boolean hasSecret = false;
+        if (cm != null) {
+            try {
+                com.mkpro.infra.sandbox.SandboxSecretBundle bundle = cm.getSandboxSecrets(id);
+                hasSecret = bundle != null && !bundle.isEmpty();
+            } catch (Exception ignored) {}
+        }
+        if (!hasSecret && !profile.getSecretRef().isBlank()) {
+            hasSecret = true;
+        }
+        dto.put("endpoint", profile.getEndpointSummary());
+        dto.put("effectiveContainerName", profile.getEffectiveContainerName());
+        dto.put("connected", connected);
+        dto.put("active", active);
+        dto.put("has_secret", hasSecret);
+        return dto;
+    }
+
+    /**
+     * Handles Multi-Sandbox Fleet Management REST endpoints under {@code /api/sandboxes/*}:
+     * <ul>
+     *   <li>{@code GET /api/sandboxes}</li>
+     *   <li>{@code POST /api/sandboxes}</li>
+     *   <li>{@code GET /api/sandboxes/health}</li>
+     *   <li>{@code POST /api/sandboxes/exec}</li>
+     *   <li>{@code GET /api/sandboxes/{id}}</li>
+     *   <li>{@code DELETE /api/sandboxes/{id}}</li>
+     *   <li>{@code POST /api/sandboxes/{id}/connect}</li>
+     *   <li>{@code POST /api/sandboxes/{id}/disconnect}</li>
+     *   <li>{@code POST /api/sandboxes/{id}/use}</li>
+     *   <li>{@code GET /api/sandboxes/{id}/health}</li>
+     * </ul>
+     */
+    private void handleSandboxesApi(HttpExchange exchange, String path) throws IOException {
+        if (!authorizeComputerRequest(exchange)) {
+            return;
+        }
+
+        String method = exchange.getRequestMethod();
+        com.mkpro.infra.sandbox.SandboxManager sbMgr = resolveSandboxManager();
+        com.mkpro.infra.sandbox.SandboxRegistry registry = sbMgr.getRegistry();
+        com.mkpro.CentralMemory cm = resolveCm();
+        if (cm != null) {
+            registry.setCentralMemory(cm);
+        }
+
+        String normalizedPath = path.endsWith("/") && path.length() > "/api/sandboxes".length()
+                ? path.substring(0, path.length() - 1)
+                : path;
+
+        try {
+            // GET / POST /api/sandboxes
+            if ("/api/sandboxes".equals(normalizedPath)) {
+                if ("GET".equalsIgnoreCase(method)) {
+                    List<Map<String, Object>> items = new ArrayList<>();
+                    for (com.mkpro.infra.sandbox.SandboxProfile p : registry.listProfiles()) {
+                        items.add(buildSafeSandboxDto(p, sbMgr, cm));
+                    }
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("status", "ok");
+                    resp.put("active_sandbox", sbMgr.getActiveSandboxId());
+                    resp.put("count", items.size());
+                    resp.put("sandboxes", items);
+                    sendComputerJsonResponse(exchange, 200, resp);
+                    return;
+                }
+                if ("POST".equalsIgnoreCase(method)) {
+                    String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                    JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+
+                    String rawId = firstJsonText(req, "id", "sandbox", "alias");
+                    if (rawId == null || rawId.isBlank()) {
+                        sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", "Field 'id' is required."));
+                        return;
+                    }
+                    String validId;
+                    try {
+                        validId = com.mkpro.infra.sandbox.SandboxProfile.validateId(rawId);
+                    } catch (IllegalArgumentException iae) {
+                        sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", iae.getMessage()));
+                        return;
+                    }
+
+                    String typeStr = firstJsonText(req, "type");
+                    com.mkpro.infra.sandbox.SandboxType type = typeStr != null
+                            ? com.mkpro.infra.sandbox.SandboxType.parse(typeStr)
+                            : ("local".equalsIgnoreCase(validId)
+                                    ? com.mkpro.infra.sandbox.SandboxType.LOCAL
+                                    : com.mkpro.infra.sandbox.SandboxType.SSH_VM);
+
+                    com.mkpro.infra.sandbox.SandboxProfile profile = registry.getProfile(validId)
+                            .orElseGet(() -> new com.mkpro.infra.sandbox.SandboxProfile(validId, type));
+                    profile.setId(validId);
+                    profile.setType(type);
+
+                    String name = firstJsonText(req, "name");
+                    if (name != null) profile.setName(name);
+
+                    if (type == com.mkpro.infra.sandbox.SandboxType.SSH_VM) {
+                        String host = firstJsonText(req, "host");
+                        String username = firstJsonText(req, "username", "user");
+                        if (host != null) profile.setHost(host);
+                        if (username != null) profile.setUsername(username);
+                        if (req.has("port") && !req.get("port").isNull()) {
+                            profile.setPort(req.get("port").asInt(22));
+                        }
+                        if (profile.getHost().isBlank() || profile.getUsername().isBlank()) {
+                            sendComputerJsonResponse(exchange, 400, Map.of(
+                                    "status", "error",
+                                    "error", "SSH_VM sandbox requires non-empty 'host' and 'username'."
+                            ));
+                            return;
+                        }
+                        String authTypeStr = firstJsonText(req, "authType", "auth_type");
+                        if (authTypeStr != null) {
+                            profile.setAuthType(com.mkpro.infra.ssh.AuthType.fromString(authTypeStr));
+                        }
+                        String keyPath = firstJsonText(req, "privateKeyPath", "private_key_path");
+                        if (keyPath != null) profile.setPrivateKeyPath(keyPath);
+                    } else if (type == com.mkpro.infra.sandbox.SandboxType.DOCKER) {
+                        String dockerImage = firstJsonText(req, "dockerImage", "docker_image", "image");
+                        String containerName = firstJsonText(req, "containerName", "container_name", "container");
+                        if (dockerImage != null) profile.setDockerImage(dockerImage);
+                        if (containerName != null) profile.setContainerName(containerName);
+                    }
+
+                    String display = firstJsonText(req, "display");
+                    if (display != null) profile.setDisplay(display);
+                    String workdir = firstJsonText(req, "defaultWorkdir", "default_workdir", "workdir");
+                    if (workdir != null) profile.setDefaultWorkdir(workdir);
+                    if (req.has("tags")) {
+                        profile.setTags(parseTagsJson(req.get("tags")));
+                    }
+                    if (req.has("autoConnect")) {
+                        profile.setAutoConnect(req.get("autoConnect").asBoolean(false));
+                    } else if (req.has("auto_connect")) {
+                        profile.setAutoConnect(req.get("auto_connect").asBoolean(false));
+                    }
+                    String notes = firstJsonText(req, "notes");
+                    if (notes != null) profile.setNotes(notes);
+                    String secretRef = firstJsonText(req, "secretRef", "secret_ref");
+                    if (secretRef != null) profile.setSecretRef(secretRef);
+
+                    String password = req.has("password") && !req.get("password").isNull()
+                            ? req.get("password").asText("") : "";
+                    String passphrase = req.has("passphrase") && !req.get("passphrase").isNull()
+                            ? req.get("passphrase").asText("") : "";
+                    String keyContent = "";
+                    if (req.has("private_key_content") && !req.get("private_key_content").isNull()) {
+                        keyContent = req.get("private_key_content").asText("");
+                    } else if (req.has("privateKeyContent") && !req.get("privateKeyContent").isNull()) {
+                        keyContent = req.get("privateKeyContent").asText("");
+                    }
+                    com.mkpro.infra.sandbox.SandboxSecretBundle secrets =
+                            new com.mkpro.infra.sandbox.SandboxSecretBundle(password, passphrase, keyContent);
+
+                    com.mkpro.infra.sandbox.SandboxProfile saved = registry.upsertProfile(
+                            profile, secrets.isEmpty() ? null : secrets
+                    );
+                    sbMgr.evictRuntime(validId);
+
+                    boolean connectNow = req.has("connect") && req.get("connect").asBoolean(false);
+                    Map<String, Object> connectResult = null;
+                    String connectError = null;
+                    if (connectNow) {
+                        try {
+                            connectResult = sbMgr.connect(validId);
+                        } catch (Exception ce) {
+                            connectError = ce.getMessage() != null ? ce.getMessage() : ce.toString();
+                        }
+                    }
+
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("status", "ok");
+                    resp.put("active_sandbox", sbMgr.getActiveSandboxId());
+                    resp.put("sandbox", buildSafeSandboxDto(saved, sbMgr, cm));
+                    if (connectResult != null) resp.put("connect_result", connectResult);
+                    if (connectError != null) resp.put("connect_error", connectError);
+                    sendComputerJsonResponse(exchange, 200, resp);
+                    return;
+                }
+                exchange.sendResponseHeaders(405, -1);
+                exchange.close();
+                return;
+            }
+
+            // GET /api/sandboxes/health
+            if ("/api/sandboxes/health".equals(normalizedPath)) {
+                if (!"GET".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                List<com.mkpro.infra.sandbox.SandboxHealth> all = sbMgr.checkAllHealth();
+                List<Map<String, Object>> list = new ArrayList<>();
+                for (com.mkpro.infra.sandbox.SandboxHealth h : all) {
+                    list.add(h.toMap());
+                }
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("status", "ok");
+                resp.put("active_sandbox", sbMgr.getActiveSandboxId());
+                resp.put("count", list.size());
+                resp.put("sandboxes", list);
+                sendComputerJsonResponse(exchange, 200, resp);
+                return;
+            }
+
+            // POST /api/sandboxes/exec
+            if ("/api/sandboxes/exec".equals(normalizedPath)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    exchange.close();
+                    return;
+                }
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+                String command = firstJsonText(req, "command");
+                if (command == null || command.isBlank()) {
+                    sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", "Field 'command' is required."));
+                    return;
+                }
+                String target = firstJsonText(req, "target", "sandbox", "id");
+                int timeout = req.has("timeout_seconds") ? req.get("timeout_seconds").asInt(30)
+                        : (req.has("timeoutSeconds") ? req.get("timeoutSeconds").asInt(30) : 30);
+                if (timeout <= 0) timeout = 30;
+
+                boolean isMulti = target != null && (
+                        "all".equalsIgnoreCase(target)
+                                || target.toLowerCase(Locale.ROOT).startsWith("tag:")
+                                || target.contains(",")
+                );
+                if (isMulti) {
+                    Map<String, com.mkpro.infra.sandbox.SandboxManager.SandboxExecResult> batch =
+                            sbMgr.execOnMany(target, command, timeout);
+                    Map<String, Object> resultsMap = new LinkedHashMap<>();
+                    for (var entry : batch.entrySet()) {
+                        resultsMap.put(entry.getKey(), entry.getValue().toMap());
+                    }
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("status", "ok");
+                    resp.put("target", target);
+                    resp.put("count", resultsMap.size());
+                    resp.put("results", resultsMap);
+                    sendComputerJsonResponse(exchange, 200, resp);
+                    return;
+                }
+
+                String resolvedId = sbMgr.resolveSandboxId(target);
+                com.mkpro.infra.sandbox.SandboxManager.SandboxExecResult res = sbMgr.exec(resolvedId, command, timeout);
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("status", res.isSuccess() ? "ok" : "error");
+                resp.put("target", resolvedId);
+                resp.putAll(res.toMap());
+                resp.put("results", Map.of(resolvedId, res.toMap()));
+                sendComputerJsonResponse(exchange, 200, resp);
+                return;
+            }
+
+            // Sub-routes: /api/sandboxes/{id} and /api/sandboxes/{id}/{action}
+            String sub = normalizedPath.substring("/api/sandboxes/".length());
+            String[] segments = sub.split("/", 2);
+            String id = URLDecoder.decode(segments[0], StandardCharsets.UTF_8).trim();
+            String action = segments.length > 1 ? segments[1].trim().toLowerCase(Locale.ROOT) : "";
+
+            if (id.isEmpty()) {
+                sendComputerJsonResponse(exchange, 400, Map.of("status", "error", "error", "Sandbox ID is required."));
+                return;
+            }
+
+            if (action.isEmpty()) {
+                if ("GET".equalsIgnoreCase(method)) {
+                    Optional<com.mkpro.infra.sandbox.SandboxProfile> opt = registry.getProfile(id);
+                    if (opt.isEmpty()) {
+                        sendComputerJsonResponse(exchange, 404, Map.of("status", "error", "error", "Sandbox not found: " + id));
+                        return;
+                    }
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("status", "ok");
+                    resp.put("active_sandbox", sbMgr.getActiveSandboxId());
+                    resp.put("sandbox", buildSafeSandboxDto(opt.get(), sbMgr, cm));
+                    sendComputerJsonResponse(exchange, 200, resp);
+                    return;
+                }
+                if ("DELETE".equalsIgnoreCase(method)) {
+                    if ("local".equalsIgnoreCase(id)) {
+                        sendComputerJsonResponse(exchange, 400, Map.of(
+                                "status", "error",
+                                "error", "Built-in 'local' sandbox cannot be deleted."
+                        ));
+                        return;
+                    }
+                    try {
+                        sbMgr.disconnect(id);
+                    } catch (Exception ignored) {}
+                    sbMgr.evictRuntime(id);
+                    boolean removed = registry.removeProfile(id);
+                    if (!removed) {
+                        sendComputerJsonResponse(exchange, 404, Map.of("status", "error", "error", "Sandbox not found: " + id));
+                        return;
+                    }
+                    if (id.equals(sbMgr.getActiveSandboxId())) {
+                        sbMgr.setActiveSandboxId("local");
+                    }
+                    sendComputerJsonResponse(exchange, 200, Map.of(
+                            "status", "deleted",
+                            "id", id,
+                            "active_sandbox", sbMgr.getActiveSandboxId()
+                    ));
+                    return;
+                }
+                exchange.sendResponseHeaders(405, -1);
+                exchange.close();
+                return;
+            }
+
+            switch (action) {
+                case "connect" -> {
+                    if (!"POST".equalsIgnoreCase(method)) {
+                        exchange.sendResponseHeaders(405, -1);
+                        exchange.close();
+                        return;
+                    }
+                    if (registry.getProfile(id).isEmpty()) {
+                        sendComputerJsonResponse(exchange, 404, Map.of("status", "error", "error", "Sandbox not found: " + id));
+                        return;
+                    }
+                    try {
+                        Map<String, Object> res = sbMgr.connect(id);
+                        sendComputerJsonResponse(exchange, 200, res);
+                    } catch (Exception ce) {
+                        sendComputerJsonResponse(exchange, 500, Map.of(
+                                "status", "error",
+                                "sandbox_id", id,
+                                "error", ce.getMessage() != null ? ce.getMessage() : ce.toString()
+                        ));
+                    }
+                }
+                case "disconnect" -> {
+                    if (!"POST".equalsIgnoreCase(method)) {
+                        exchange.sendResponseHeaders(405, -1);
+                        exchange.close();
+                        return;
+                    }
+                    boolean disconnected = sbMgr.disconnect(id);
+                    sendComputerJsonResponse(exchange, 200, Map.of(
+                            "status", disconnected ? "disconnected" : "not_connected",
+                            "sandbox_id", id,
+                            "disconnected", disconnected
+                    ));
+                }
+                case "use" -> {
+                    if (!"POST".equalsIgnoreCase(method)) {
+                        exchange.sendResponseHeaders(405, -1);
+                        exchange.close();
+                        return;
+                    }
+                    Optional<com.mkpro.infra.sandbox.SandboxProfile> opt = registry.getProfile(id);
+                    if (opt.isEmpty()) {
+                        sendComputerJsonResponse(exchange, 404, Map.of("status", "error", "error", "Sandbox not found: " + id));
+                        return;
+                    }
+                    sbMgr.setActiveSandboxId(id);
+                    sendComputerJsonResponse(exchange, 200, Map.of(
+                            "status", "ok",
+                            "active_sandbox", sbMgr.getActiveSandboxId(),
+                            "sandbox", buildSafeSandboxDto(opt.get(), sbMgr, cm)
+                    ));
+                }
+                case "health" -> {
+                    if (!"GET".equalsIgnoreCase(method)) {
+                        exchange.sendResponseHeaders(405, -1);
+                        exchange.close();
+                        return;
+                    }
+                    com.mkpro.infra.sandbox.SandboxHealth h = sbMgr.checkHealth(id);
+                    Map<String, Object> resp = new LinkedHashMap<>(h.toMap());
+                    resp.put("status", "ok");
+                    sendComputerJsonResponse(exchange, 200, resp);
+                }
+                default -> sendComputerJsonResponse(exchange, 404, Map.of(
+                        "status", "error",
+                        "error", "Unknown sandbox action: " + action
+                ));
+            }
+        } catch (Exception e) {
+            logger.debug("[RestApiHandler] <<< Sandboxes API Exception: " + e.getMessage());
+            sendComputerJsonResponse(exchange, 500, Map.of(
+                    "status", "error",
+                    "error", e.getMessage() != null ? e.getMessage() : e.toString()
+            ));
+        }
+    }
+
     private static List<String> parseModifiersJson(JsonNode node) {
         if (node == null || node.isNull()) return List.of();
         List<String> out = new ArrayList<>();
@@ -1807,38 +2309,39 @@ class RestApiHandler {
         com.mkpro.infra.computer.macro.MacroRecorderReplayer macroRecorder =
                 com.mkpro.infra.computer.macro.MacroRecorderReplayer.getInstance();
 
-        // Enforce CSRF / Origin / Bearer-token verification on mutating POST /api/computer/* routes
-        if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) || "DELETE".equalsIgnoreCase(method)) {
-            Optional<String> authErr = checkComputerMutationSecurity(exchange);
-            if (authErr.isPresent()) {
-                sendComputerJsonResponse(exchange, 403, Map.of("status", "error", "error", authErr.get()));
-                return;
-            }
-        } else {
-            // Also block cross-site Origin reads on sensitive computer endpoints
-            String origin = exchange.getRequestHeaders() != null ? exchange.getRequestHeaders().getFirst("Origin") : null;
-            String host = exchange.getRequestHeaders() != null ? exchange.getRequestHeaders().getFirst("Host") : null;
-            int port = webChatServer != null ? webChatServer.getHttpPort() : -1;
-            if (isCrossSiteOrigin(origin, host, port)) {
-                sendComputerJsonResponse(exchange, 403, Map.of("status", "error", "error", "Forbidden: cross-site Origin rejected"));
-                return;
-            }
+        // Enforce CSRF / Origin / Bearer-token verification on /api/computer/* routes
+        if (!authorizeComputerRequest(exchange)) {
+            return;
         }
 
         try {
-            String alias = "default";
+            String alias = resolveSandboxManager().getActiveSandboxId();
+            String querySandbox = null;
+            String queryAlias = null;
+            String querySessionAlias = null;
             String rawQuery = exchange.getRequestURI().getQuery();
             if (rawQuery != null) {
                 for (String param : rawQuery.split("&")) {
-                    if (param.startsWith("alias=")) {
-                        alias = URLDecoder.decode(param.substring(6), StandardCharsets.UTF_8).trim();
+                    if (param.startsWith("sandbox=")) {
+                        querySandbox = URLDecoder.decode(param.substring(8), StandardCharsets.UTF_8).trim();
+                    } else if (param.startsWith("alias=")) {
+                        queryAlias = URLDecoder.decode(param.substring(6), StandardCharsets.UTF_8).trim();
+                    } else if (param.startsWith("sessionAlias=")) {
+                        querySessionAlias = URLDecoder.decode(param.substring(13), StandardCharsets.UTF_8).trim();
                     }
                 }
+            }
+            if (querySandbox != null && !querySandbox.isBlank()) {
+                alias = querySandbox;
+            } else if (queryAlias != null && !queryAlias.isBlank()) {
+                alias = queryAlias;
+            } else if (querySessionAlias != null && !querySessionAlias.isBlank()) {
+                alias = querySessionAlias;
             }
 
             if ("/api/computer/status".equals(path)) {
                 Map<String, Object> resp = new LinkedHashMap<>(sandbox.getStatus(alias));
-                String frame = sandbox.getLastFrameBase64();
+                String frame = sandbox.getLastFrameBase64(alias);
                 if (frame != null && !frame.isEmpty()) {
                     resp.put("lastFrameBase64", frame);
                 }
@@ -1980,16 +2483,15 @@ class RestApiHandler {
                 String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                 if (!body.isBlank()) {
                     JsonNode req = mapper.readTree(body);
-                    if (req.has("alias") && !req.get("alias").asText().isBlank()) {
-                        alias = req.get("alias").asText().trim();
-                    }
+                    String bodySandbox = firstJsonText(req, "sandbox", "alias", "sessionAlias");
+                    if (bodySandbox != null) alias = bodySandbox;
                 }
                 Map<String, Object> inspectRes = new LinkedHashMap<>(sandbox.inspectUi(alias));
                 Map<String, Object> st = sandbox.getStatus(alias);
                 for (Map.Entry<String, Object> e : st.entrySet()) {
                     inspectRes.putIfAbsent(e.getKey(), e.getValue());
                 }
-                String frame = sandbox.getLastFrameBase64();
+                String frame = sandbox.getLastFrameBase64(alias);
                 if (frame != null && !frame.isEmpty()) {
                     inspectRes.put("lastFrameBase64", frame);
                 }
@@ -2015,9 +2517,8 @@ class RestApiHandler {
                 }
                 String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                 JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
-                if (req.has("alias") && !req.get("alias").asText().isBlank()) {
-                    alias = req.get("alias").asText().trim();
-                }
+                String bodySandbox = firstJsonText(req, "sandbox", "alias", "sessionAlias");
+                if (bodySandbox != null) alias = bodySandbox;
                 String act = req.path("action").asText("list").trim().toLowerCase(Locale.ROOT);
                 String name = req.path("name").asText("").trim();
                 String desc = req.path("description").asText("").trim();
@@ -2039,7 +2540,7 @@ class RestApiHandler {
                                     req.get("variables_json").asText("")));
                         }
                         macroRes = new LinkedHashMap<>(macroRecorder.replay(name, alias, sandbox, vars));
-                        String frame = sandbox.getLastFrameBase64();
+                        String frame = sandbox.getLastFrameBase64(alias);
                         if (frame != null && !frame.isEmpty()) {
                             macroRes.put("lastFrameBase64", frame);
                         }
@@ -2103,9 +2604,8 @@ class RestApiHandler {
                 String container = null;
                 if (!body.isBlank()) {
                     JsonNode req = mapper.readTree(body);
-                    if (req.has("alias") && !req.get("alias").asText().isBlank()) {
-                        alias = req.get("alias").asText().trim();
-                    }
+                    String bodySandbox = firstJsonText(req, "sandbox", "alias", "sessionAlias");
+                    if (bodySandbox != null) alias = bodySandbox;
                     if (req.has("backend") && !req.get("backend").asText().isBlank()) {
                         backend = req.get("backend").asText().trim().toLowerCase(Locale.ROOT);
                     }
@@ -2124,7 +2624,7 @@ class RestApiHandler {
                     initRes.putAll(snap);
                     initRes.put("status", "ok");
                 }
-                String frame = sandbox.getLastFrameBase64();
+                String frame = sandbox.getLastFrameBase64(alias);
                 if (frame != null && !frame.isEmpty()) {
                     initRes.put("lastFrameBase64", frame);
                 }
@@ -2138,9 +2638,8 @@ class RestApiHandler {
                     String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                     if (!body.isBlank()) {
                         JsonNode req = mapper.readTree(body);
-                        if (req.has("alias") && !req.get("alias").asText().isBlank()) {
-                            alias = req.get("alias").asText().trim();
-                        }
+                        String bodySandbox = firstJsonText(req, "sandbox", "alias", "sessionAlias");
+                        if (bodySandbox != null) alias = bodySandbox;
                         if (req.has("crop") && !req.get("crop").asText().isBlank()) {
                             crop = req.get("crop").asText().trim();
                         }
@@ -2151,7 +2650,7 @@ class RestApiHandler {
                 for (Map.Entry<String, Object> e : st.entrySet()) {
                     snap.putIfAbsent(e.getKey(), e.getValue());
                 }
-                String frame = sandbox.getLastFrameBase64();
+                String frame = sandbox.getLastFrameBase64(alias);
                 if (frame != null && !frame.isEmpty()) {
                     snap.put("lastFrameBase64", frame);
                 }
@@ -2167,9 +2666,8 @@ class RestApiHandler {
                 }
                 String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                 JsonNode req = body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
-                if (req.has("alias") && !req.get("alias").asText().isBlank()) {
-                    alias = req.get("alias").asText().trim();
-                }
+                String bodySandbox = firstJsonText(req, "sandbox", "alias", "sessionAlias");
+                if (bodySandbox != null) alias = bodySandbox;
                 String action = req.has("action") ? req.get("action").asText("click").trim().toLowerCase(Locale.ROOT) : "click";
                 Integer xObj = req.has("x") && !req.get("x").isNull() ? req.get("x").asInt(500) : null;
                 Integer yObj = req.has("y") && !req.get("y").isNull() ? req.get("y").asInt(500) : null;
@@ -2303,7 +2801,7 @@ class RestApiHandler {
                 for (Map.Entry<String, Object> e : st.entrySet()) {
                     actionRes.putIfAbsent(e.getKey(), e.getValue());
                 }
-                String frame = sandbox.getLastFrameBase64();
+                String frame = sandbox.getLastFrameBase64(alias);
                 if (frame != null && !frame.isEmpty()) {
                     actionRes.put("lastFrameBase64", frame);
                 }

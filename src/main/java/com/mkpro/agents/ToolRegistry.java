@@ -149,6 +149,17 @@ public class ToolRegistry {
         toolCache.put("ssh_disconnect", List.of(SshTools.createDisconnectTool()));
         toolCache.put("ssh_status", List.of(SshTools.createStatusTool()));
 
+        // Multi-Sandbox Fleet Management tool suite & individual tools (6 tools)
+        List<BaseTool> sandboxSuite = SandboxTools.createSuite();
+        toolCache.put("sandbox", sandboxSuite);
+        toolCache.put("sandbox_tools", sandboxSuite);
+        toolCache.put("sandbox_list", List.of(SandboxTools.createListTool()));
+        toolCache.put("sandbox_connect", List.of(SandboxTools.createConnectTool()));
+        toolCache.put("sandbox_disconnect", List.of(SandboxTools.createDisconnectTool()));
+        toolCache.put("sandbox_use", List.of(SandboxTools.createUseTool()));
+        toolCache.put("sandbox_exec", List.of(SandboxTools.createExecTool()));
+        toolCache.put("sandbox_health", List.of(SandboxTools.createHealthTool()));
+
         // VM-First, Docker & Local Computer Use tool suite (12 tools)
         List<BaseTool> computerSuite = ComputerUseTools.createSuite();
         toolCache.put("computer", computerSuite);

@@ -234,6 +234,7 @@ public class MkPro {
         registry.register(new CaptureCommand());
         registry.register(new CompactCommand());
         registry.register(new SshCommand());
+        registry.register(new SandboxCommand());
         registry.register(new ComputerCommand());
         registry.register(new VerifyCommand());
         registry.register(new ExecCommand());

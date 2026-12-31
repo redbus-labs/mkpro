@@ -3,6 +3,7 @@ package com.mkpro.commands.impl;
 import com.mkpro.commands.Command;
 import com.mkpro.core.MkProContext;
 import com.mkpro.infra.computer.VmDesktopSandbox;
+import com.mkpro.infra.sandbox.SandboxManager;
 import com.mkpro.tools.BrowserUseTools;
 
 import java.io.PrintWriter;
@@ -38,11 +39,14 @@ public class ComputerCommand implements Command {
                 ? context.getTerminal().writer()
                 : new PrintWriter(System.out, true);
         VmDesktopSandbox sandbox = VmDesktopSandbox.getInstance();
+        String defaultSandboxId = SandboxManager.getInstance().getActiveSandboxId();
 
         if (args == null || args.length == 0 || "status".equalsIgnoreCase(args[0])) {
-            String alias = (args != null && args.length > 1) ? args[1] : "default";
+            String alias = (args != null && args.length > 1) ? args[1] : defaultSandboxId;
             Map<String, Object> st = sandbox.getStatus(alias);
             writer.println(BOLD + CYAN + "Computer Use & Desktop Sandbox Status:" + RESET);
+            writer.println("  Active Sandbox:     " + BRIGHT_GREEN + st.get("active_sandbox") + RESET +
+                    " (target=" + st.get("sandbox_id") + ")");
             writer.println("  Mode:               " + BRIGHT_GREEN + st.get("mode") + RESET +
                     " (" + st.get("computerUseMode") + ", backend=" + st.get("backend") + ")");
             writer.println("  SSH Alias:          " + st.get("alias") + " (SSH connected: " + st.get("sshConnected") + ")");
@@ -79,7 +83,7 @@ public class ComputerCommand implements Command {
                     writer.flush();
                     return;
                 }
-                String alias = args.length > 1 ? args[1] : "default";
+                String alias = args.length > 1 ? args[1] : defaultSandboxId;
                 writer.println(BLUE + "[ComputerUse] Initializing remote VM X11 desktop (:99, 1280x800) on alias '" + alias + "'..." + RESET);
                 writer.flush();
                 Map<String, Object> res = sandbox.initVmDesktop(alias);
@@ -133,7 +137,7 @@ public class ComputerCommand implements Command {
                 return;
             }
             case "windows": {
-                String alias = args.length > 1 ? args[1] : "default";
+                String alias = args.length > 1 ? args[1] : defaultSandboxId;
                 Map<String, Object> res = sandbox.windowAction(alias, "list", "");
                 if ("ok".equals(res.get("status"))) {
                     writer.println(BOLD + CYAN + "[ComputerUse] Visible Windows (" + res.get("count") + "):" + RESET);
@@ -153,7 +157,7 @@ public class ComputerCommand implements Command {
                 return;
             }
             case "inspect": {
-                String alias = args.length > 1 ? args[1] : "default";
+                String alias = args.length > 1 ? args[1] : defaultSandboxId;
                 Map<String, Object> res = sandbox.inspectUi(alias);
                 if ("ok".equals(res.get("status"))) {
                     writer.println(GREEN + "[ComputerUse] Desktop UI Inspected (" + res.get("element_count") +
@@ -169,7 +173,7 @@ public class ComputerCommand implements Command {
             }
             case "screenshot":
             case "snap": {
-                String alias = args.length > 1 ? args[1] : "default";
+                String alias = args.length > 1 ? args[1] : defaultSandboxId;
                 Map<String, Object> res = sandbox.captureScreenshot(alias, null, null, "cli_screenshot", true);
                 if ("ok".equals(res.get("status"))) {
                     writer.println(GREEN + "[ComputerUse] Screenshot saved: " + res.get("screenshot_path") +
@@ -188,7 +192,7 @@ public class ComputerCommand implements Command {
                 }
                 int x = Integer.parseInt(args[1]);
                 int y = Integer.parseInt(args[2]);
-                String alias = args.length > 3 ? args[3] : "default";
+                String alias = args.length > 3 ? args[3] : defaultSandboxId;
                 Map<String, Object> res = sandbox.click(alias, x, y, 1, false);
                 if ("ok".equals(res.get("status"))) {
                     writer.println(GREEN + "[ComputerUse] Clicked (" + x + "," + y + ") -> " + res.get("screenshot_path") + RESET);
@@ -205,7 +209,7 @@ public class ComputerCommand implements Command {
                     return;
                 }
                 String text = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
-                Map<String, Object> res = sandbox.type("default", text, false);
+                Map<String, Object> res = sandbox.type(defaultSandboxId, text, false);
                 if ("ok".equals(res.get("status"))) {
                     writer.println(GREEN + "[ComputerUse] Typed text -> " + res.get("screenshot_path") + RESET);
                 } else {
@@ -220,7 +224,7 @@ public class ComputerCommand implements Command {
                     writer.flush();
                     return;
                 }
-                Map<String, Object> res = sandbox.key("default", args[1]);
+                Map<String, Object> res = sandbox.key(defaultSandboxId, args[1]);
                 if ("ok".equals(res.get("status"))) {
                     writer.println(GREEN + "[ComputerUse] Sent key '" + args[1] + "' -> " + res.get("screenshot_path") + RESET);
                 } else {
@@ -236,7 +240,7 @@ public class ComputerCommand implements Command {
                     return;
                 }
                 String cmd = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
-                Map<String, Object> res = sandbox.launchApp("default", cmd);
+                Map<String, Object> res = sandbox.launchApp(defaultSandboxId, cmd);
                 if ("ok".equals(res.get("status"))) {
                     writer.println(GREEN + "[ComputerUse] Launched '" + cmd + "' -> " + res.get("screenshot_path") + RESET);
                 } else {

@@ -17,6 +17,7 @@ public final class StoreKeys {
     public static final String OPENAI_SERVERS = "openai_servers";
     public static final String SELECTED_OPENAI_SERVER = "selected_openai_server";
     public static final String SSH_SANDBOX_CONFIG = "ssh_sandbox_config";
+    public static final String SANDBOX_VAULT = "sandbox_vault";
     public static final String FILTER_CONFIG = "filter_config";
 
     // Knowledge store prefix

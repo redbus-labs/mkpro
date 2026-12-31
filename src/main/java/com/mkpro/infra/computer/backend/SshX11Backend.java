@@ -59,6 +59,9 @@ public class SshX11Backend implements DesktopBackend {
         if (requestedAlias != null && !requestedAlias.isBlank()) {
             return requestedAlias.trim();
         }
+        if (this.alias != null && !this.alias.isBlank() && !"default".equals(this.alias)) {
+            return this.alias;
+        }
         SshSessionManager ssh = SshSessionManager.getInstance();
         if (ssh.hasActiveSession("default")) {
             return "default";

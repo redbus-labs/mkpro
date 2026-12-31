@@ -132,11 +132,22 @@ public class WebSocketSink implements MkProEventListener {
             case COMPUTER_FRAME -> {
                 ObjectNode msg = MAPPER.createObjectNode();
                 msg.put("type", "computer_frame");
+                String sandboxId = event.get("sandboxId");
+                if (sandboxId == null || sandboxId.isBlank()) {
+                    sandboxId = event.get("sandbox_id");
+                }
+                if (sandboxId == null || sandboxId.isBlank()) {
+                    sandboxId = com.mkpro.infra.sandbox.SandboxManager.getInstance().getActiveSandboxId();
+                }
                 String frameB64 = "";
                 try {
-                    String b64 = VmDesktopSandbox.INSTANCE.getLastFrameBase64();
+                    String b64 = VmDesktopSandbox.INSTANCE.getLastFrameBase64(sandboxId);
+                    if (b64 == null || b64.isEmpty()) {
+                        b64 = VmDesktopSandbox.INSTANCE.getLastFrameBase64();
+                    }
                     if (b64 != null) frameB64 = b64;
                 } catch (Exception ignored) {}
+                msg.put("sandbox_id", sandboxId);
                 msg.put("frame_base64", frameB64);
                 msg.put("action", event.get("action"));
                 double diffPct = 0.0;

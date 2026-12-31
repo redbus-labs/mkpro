@@ -55,6 +55,7 @@ public class WebChatServer {
     private volatile RestApiHandler restApiHandler;
     private volatile com.mkpro.api.ApiGatewayServer sharedApiGateway;
     private volatile java.util.concurrent.ExecutorService httpExecutor;
+    private volatile com.mkpro.infra.sandbox.SandboxManager sandboxManager;
 
     // All connected WebSocket clients
     private final Set<WebSocket> clients = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -137,6 +138,18 @@ public class WebChatServer {
      */
     public com.mkpro.api.ApiGatewayServer getSharedApiGateway() {
         return sharedApiGateway;
+    }
+
+    /**
+     * Optional override for the {@link com.mkpro.infra.sandbox.SandboxManager} used by {@code /api/sandboxes/*}.
+     * Defaults to {@link com.mkpro.infra.sandbox.SandboxManager#getInstance()} when unset.
+     */
+    public void setSandboxManager(com.mkpro.infra.sandbox.SandboxManager sandboxManager) {
+        this.sandboxManager = sandboxManager;
+    }
+
+    public com.mkpro.infra.sandbox.SandboxManager getSandboxManager() {
+        return sandboxManager != null ? sandboxManager : com.mkpro.infra.sandbox.SandboxManager.getInstance();
     }
 
     /**

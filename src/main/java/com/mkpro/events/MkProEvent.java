@@ -225,7 +225,15 @@ public class MkProEvent {
 
     public static MkProEvent computerFrame(String mode, String backend, String screenshotPath, String action,
                                            int width, int height, double diffPercent) {
+        return computerFrame(null, mode, backend, screenshotPath, action, width, height, diffPercent);
+    }
+
+    public static MkProEvent computerFrame(String sandboxId, String mode, String backend, String screenshotPath,
+                                           String action, int width, int height, double diffPercent) {
         Map<String, String> map = new HashMap<>();
+        String sid = (sandboxId != null && !sandboxId.isBlank()) ? sandboxId.trim() : "default";
+        map.put("sandboxId", sid);
+        map.put("sandbox_id", sid);
         map.put("mode", mode != null ? mode : "");
         map.put("backend", backend != null ? backend : "");
         map.put("screenshotPath", screenshotPath != null ? screenshotPath : "");

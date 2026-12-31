@@ -764,8 +764,9 @@ public class AgentManager {
             List<BaseTool> fetchUrlTools = new ArrayList<>();
             fetchUrlTools.add(FetchUrlTools.create());
 
-            // Persistent SSH tools
+            // Persistent SSH tools & Multi-Sandbox Fleet Management tools
             List<BaseTool> sshTools = new ArrayList<>(SshTools.createSuite());
+            List<BaseTool> sandboxTools = new ArrayList<>(SandboxTools.createSuite());
 
             // 2. Aggregate specialized arrays tailored to agent roles
             List<BaseTool> symbolIndexTools = new ArrayList<>(SymbolIndexTool.createSuite());
@@ -904,8 +905,9 @@ public class AgentManager {
             coordinatorTools.add(com.mkpro.tools.AudioTranscriptionTool.create());
             coordinatorTools.add(CentralMemoryTools.commitToMemory());
             coordinatorTools.add(CentralMemoryTools.recallProjectMemory());
-            // Direct SSH tool suite for Coordinator (enables seamless remote command execution)
+            // Direct SSH & Sandbox Fleet Management tool suites for Coordinator
             coordinatorTools.addAll(sshTools);
+            coordinatorTools.addAll(sandboxTools);
             // Peer agent communication — Coordinator can directly ask other instances
             coordinatorTools.addAll(toolRegistry.get("ask_peer_agent"));
             coordinatorTools.addAll(toolRegistry.get("list_peers"));
@@ -1015,7 +1017,13 @@ public class AgentManager {
                 coordInstruction += peersContext.toString();
             }
 
-            coordInstruction += "\n\n── PARALLEL SUB-AGENT FAN-OUT ──\nYou can use `ask_parallel_agents` to execute multiple specialist sub-agents concurrently in parallel (fan-out / fan-in) and combine their results.\n";
+            // Inject Available Sandboxes info when non-trivial sandboxes are registered
+            String sandboxesContext = buildAvailableSandboxesContext();
+            if (!sandboxesContext.isEmpty()) {
+                coordInstruction += sandboxesContext;
+            }
+
+            coordInstruction += "\n\n── PARALLEL SUB-AGENT FAN-OUT ──\nYou can use `ask_parallel_agents` to execute multiple specialist sub-agents concurrently in parallel (fan-out / fan-in) and combine their results, optionally assigning each task its own `sandbox` target.\n";
             coordInstruction += "\n\n── MULTIMODAL VISION & AUDIO ──\n"
                 + "You CAN use analyze_image and transcribe_audio directly to read and analyze any image or audio file on disk without delegating, as well as inspecting inline image/audio attachments directly.\n"
                 + "When the user attaches inline images or audio in the conversation turn, you HAVE direct multimodal vision/audio access to them in the current message parts.\n"
@@ -1059,7 +1067,7 @@ public class AgentManager {
                 LlmAgent.Builder agentBuilder = LlmAgent.builder()
                         .name(def.getName())
                         .description(def.getDescription())
-                        .instruction(com.mkpro.utils.InstructionSanitizer.sanitize(fullContext + "\n\nSpecific Instruction: " + def.getInstruction()))
+                        .instruction(com.mkpro.utils.InstructionSanitizer.sanitize(fullContext + sandboxesContext + "\n\nSpecific Instruction: " + def.getInstruction()))
                         .model(llm)
                         .planning(true)
                         .beforeModelCallbackSync(createInLoopVisionCallback());
@@ -1310,13 +1318,30 @@ public class AgentManager {
                 }
                 
                 final AgentConfig finalConfig = config;
+                final AgentDefinition targetDef = agentDefinitions != null ? agentDefinitions.get(targetAgent) : null;
+                final String defSandbox = (targetDef != null && targetDef.getSandbox() != null && !targetDef.getSandbox().isBlank())
+                        ? targetDef.getSandbox().trim()
+                        : null;
+                final String sandboxesCtx = buildAvailableSandboxesContext();
                 return Single.fromCallable(() -> {
+                    com.mkpro.api.engine.TurnExecutionContext effectiveCtx = capturedTurnCtx;
+                    if (capturedTurnCtx != null && defSandbox != null) {
+                        effectiveCtx = capturedTurnCtx.forkForSubAgent(defSandbox);
+                    } else if (capturedTurnCtx == null && defSandbox != null) {
+                        effectiveCtx = new com.mkpro.api.engine.TurnExecutionContext(
+                                "delegate-" + java.util.UUID.randomUUID().toString().substring(0, 8),
+                                "interactive",
+                                com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE,
+                                null
+                        );
+                        effectiveCtx.setSandboxId(defSandbox);
+                    }
                     com.mkpro.api.engine.TurnExecutionContext prevCtx =
-                            com.mkpro.api.engine.TurnExecutionContext.attach(capturedTurnCtx);
+                            com.mkpro.api.engine.TurnExecutionContext.attach(effectiveCtx);
                     try {
                         String result = executeSubAgent(new AgentRequest(
                             targetAgent, 
-                            targetAgentInstruction + contextInfo,
+                            targetAgentInstruction + contextInfo + sandboxesCtx,
                             finalConfig.getModelName(),
                             finalConfig.getProvider(),
                             instruction,
@@ -1334,6 +1359,52 @@ public class AgentManager {
     }
 
     /**
+     * Builds a concise {@code ── AVAILABLE SANDBOXES ──} instruction block when non-trivial sandboxes
+     * (beyond the built-in {@code local} profile) are registered in {@link com.mkpro.infra.sandbox.SandboxManager}.
+     */
+    public static String buildAvailableSandboxesContext() {
+        return buildAvailableSandboxesContext(com.mkpro.infra.sandbox.SandboxManager.getInstance());
+    }
+
+    public static String buildAvailableSandboxesContext(com.mkpro.infra.sandbox.SandboxManager sbManager) {
+        try {
+            if (sbManager == null) return "";
+            List<com.mkpro.infra.sandbox.SandboxProfile> profiles = sbManager.getRegistry().listProfiles();
+            if (profiles == null || profiles.isEmpty()) return "";
+            boolean hasNonTrivial = false;
+            for (var p : profiles) {
+                if (p != null && !"local".equalsIgnoreCase(p.getId())) {
+                    hasNonTrivial = true;
+                    break;
+                }
+            }
+            if (!hasNonTrivial) {
+                return "";
+            }
+            String activeId = sbManager.getActiveSandboxId();
+            StringBuilder sb = new StringBuilder("\n\n── AVAILABLE SANDBOXES ──\n");
+            sb.append("Active default sandbox: ").append(activeId).append("\n");
+            for (var p : profiles) {
+                if (p == null) continue;
+                boolean connected = sbManager.isConnected(p.getId());
+                boolean isActive = p.getId().equals(activeId);
+                sb.append("  • ").append(p.getId());
+                if (isActive) sb.append(" [active]");
+                sb.append(" (").append(p.getType().name())
+                  .append(", ").append(connected ? "connected" : "disconnected");
+                if (!p.getTags().isEmpty()) {
+                    sb.append(", tags: ").append(String.join(",", p.getTags()));
+                }
+                sb.append(") — ").append(p.getEndpointSummary()).append("\n");
+            }
+            sb.append("Use `sandbox_list`/`sandbox_use`/`sandbox_exec`/`sandbox_health` or pass `sandbox=\"<id>\"` on SSH/Computer tools or `ask_parallel_agents` tasks.\n");
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /**
      * Executes a sub-agent directly, bypassing the Coordinator LLM orchestrator.
      * Used by Fast Routing when intent/keyword match has high confidence.
      *
@@ -1344,15 +1415,16 @@ public class AgentManager {
      */
     private BaseTool createParallelDelegationTool() {
         String toolName = "ask_parallel_agents";
-        String description = "Executes multiple specialist sub-agent tasks concurrently in parallel (fan-out / fan-in) and returns their combined results. Pass a JSON array in 'tasks_json' (e.g. [{\"agent\":\"Architect\",\"instruction\":\"...\"},{\"agent\":\"SecurityAuditor\",\"instruction\":\"...\"}]) OR use agent_1/instruction_1, agent_2/instruction_2, agent_3/instruction_3.";
+        String description = "Executes multiple specialist sub-agent tasks concurrently in parallel (fan-out / fan-in) and returns their combined results. Pass a JSON array in 'tasks_json' (e.g. [{\"agent\":\"UbuntuOps\",\"instruction\":\"...\",\"sandbox\":\"box-a\"},{\"agent\":\"Tester\",\"instruction\":\"...\",\"sandbox\":\"box-b\"}]) OR use agent_1/instruction_1/sandbox_1, agent_2/instruction_2/sandbox_2, agent_3/instruction_3/sandbox_3.";
         return new BaseTool(toolName, description) {
             @Override
             public Optional<FunctionDeclaration> declaration() {
                 Map<String, Schema> props = new LinkedHashMap<>();
-                props.put("tasks_json", Schema.builder().type("STRING").description("JSON array of tasks").build());
+                props.put("tasks_json", Schema.builder().type("STRING").description("JSON array of tasks: [{\"agent\":\"...\",\"instruction\":\"...\",\"sandbox\":\"optional-sandbox-id\"}]").build());
                 for (int i = 1; i <= 3; i++) {
                     props.put("agent_" + i, Schema.builder().type("STRING").description("Specialist agent " + i).build());
                     props.put("instruction_" + i, Schema.builder().type("STRING").description("Instruction for agent_" + i).build());
+                    props.put("sandbox_" + i, Schema.builder().type("STRING").description("Optional target sandbox ID for agent_" + i).build());
                 }
                 return Optional.of(FunctionDeclaration.builder().name(name()).description(description()).parameters(Schema.builder().type("OBJECT").properties(ImmutableMap.copyOf(props)).build()).build());
             }
@@ -1384,26 +1456,55 @@ public class AgentManager {
                     for (var n : root) {
                         String ag = n.has("agent") ? n.get("agent").asText("") : n.path("agentName").asText("");
                         String in = n.has("instruction") ? n.get("instruction").asText("") : n.path("prompt").asText("");
-                        if (!ag.isBlank() && !in.isBlank()) tasks.add(new String[]{ag.trim(), in.trim()});
+                        String sb = n.has("sandbox") ? n.get("sandbox").asText("") : "";
+                        if (!ag.isBlank() && !in.isBlank()) tasks.add(new String[]{ag.trim(), in.trim(), sb.trim()});
                     }
                 }
             } catch (Exception ignored) {}
         }
         for (int i = 1; i <= 3; i++) {
-            Object ag = args != null ? args.get("agent_" + i) : null, in = args != null ? args.get("instruction_" + i) : null;
-            if (ag instanceof String && in instanceof String && !((String) ag).isBlank() && !((String) in).isBlank()) tasks.add(new String[]{((String) ag).trim(), ((String) in).trim()});
+            Object ag = args != null ? args.get("agent_" + i) : null;
+            Object in = args != null ? args.get("instruction_" + i) : null;
+            Object sb = args != null ? args.get("sandbox_" + i) : null;
+            if (ag instanceof String && in instanceof String && !((String) ag).isBlank() && !((String) in).isBlank()) {
+                String sbStr = (sb instanceof String) ? ((String) sb).trim() : "";
+                tasks.add(new String[]{((String) ag).trim(), ((String) in).trim(), sbStr});
+            }
         }
         if (tasks.isEmpty()) return Map.of("result", "Error: No tasks provided", "agents_count", 0, "duration_ms", 0L);
         int count = tasks.size();
         final com.mkpro.api.engine.TurnExecutionContext capturedTurnCtx =
                 com.mkpro.api.engine.TurnExecutionContext.current();
         List<java.util.concurrent.CompletableFuture<String>> futures = new ArrayList<>();
-        for (String[] pair : tasks) {
+        for (String[] triple : tasks) {
+            final String rawAgent = triple[0];
+            final String taskInstruction = triple[1];
+            final String explicitSandbox = triple[2];
             futures.add(java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                String resolvedAgent = normalizeParallelAgentName(rawAgent, taskInstruction);
+                AgentDefinition def = agentDefinitions != null ? agentDefinitions.get(resolvedAgent) : null;
+                String taskSandbox = !explicitSandbox.isBlank()
+                        ? explicitSandbox
+                        : (def != null && def.getSandbox() != null && !def.getSandbox().isBlank() ? def.getSandbox().trim() : null);
+
+                com.mkpro.api.engine.TurnExecutionContext childCtx;
+                if (capturedTurnCtx != null) {
+                    childCtx = capturedTurnCtx.forkForSubAgent(taskSandbox);
+                } else {
+                    childCtx = new com.mkpro.api.engine.TurnExecutionContext(
+                            "parallel-" + java.util.UUID.randomUUID().toString().substring(0, 8),
+                            "interactive",
+                            com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE,
+                            null
+                    );
+                    if (taskSandbox != null) {
+                        childCtx.setSandboxId(taskSandbox);
+                    }
+                }
                 com.mkpro.api.engine.TurnExecutionContext prevCtx =
-                        com.mkpro.api.engine.TurnExecutionContext.attach(capturedTurnCtx);
+                        com.mkpro.api.engine.TurnExecutionContext.attach(childCtx);
                 try {
-                    return runSingleParallelTask(pair[0], pair[1]);
+                    return runSingleParallelTask(resolvedAgent, taskInstruction, taskSandbox);
                 } finally {
                     com.mkpro.api.engine.TurnExecutionContext.detach(prevCtx);
                 }
@@ -1415,19 +1516,28 @@ public class AgentManager {
         return Map.of("result", combined, "agents_count", count, "duration_ms", elapsed);
     }
 
-    private String runSingleParallelTask(String rawAgent, String instruction) {
+    private String normalizeParallelAgentName(String rawAgent, String instruction) {
         String ag = rawAgent.startsWith("ask_") ? rawAgent.substring(4) : rawAgent;
         if (agentDefinitions != null && !agentDefinitions.containsKey(ag)) {
-            for (String k : agentDefinitions.keySet()) if (k.replace("_", "").equalsIgnoreCase(ag.replace("_", ""))) { ag = k; break; }
+            for (String k : agentDefinitions.keySet()) {
+                if (k.replace("_", "").equalsIgnoreCase(ag.replace("_", ""))) {
+                    ag = k;
+                    break;
+                }
+            }
         }
-        ag = resolveCodingSpecialist(ag, instruction, projectContext);
+        return resolveCodingSpecialist(ag, instruction, projectContext);
+    }
+
+    private String runSingleParallelTask(String ag, String instruction, String taskSandbox) {
         com.mkpro.api.engine.TurnExecutionContext turnCtx =
                 com.mkpro.api.engine.TurnExecutionContext.current();
+        String sandboxSuffix = (taskSandbox != null && !taskSandbox.isBlank()) ? " @ " + taskSandbox : "";
         if (turnCtx != null) {
             turnCtx.setLastDelegatedAgent(ag);
             turnCtx.emitLiveEvent(
                     com.mkpro.api.model.CanonicalDtos.TurnStreamEvent.reasoningDelta(
-                            "\n[Parallel delegating to " + ag + "...]\n"));
+                            "\n[Parallel delegating to " + ag + sandboxSuffix + "...]\n"));
         } else {
             AgentManager.lastDelegatedAgent = ag;
         }
@@ -1436,9 +1546,13 @@ public class AgentManager {
         AgentDefinition def = agentDefinitions != null ? agentDefinitions.get(ag) : null;
         String defInst = (def != null && def.getInstruction() != null) ? def.getInstruction() : "";
         String ctxInfo = (def == null || def.isNeedsContext()) && projectContext != null && !projectContext.isEmpty() ? "\n\n" + projectContext : "";
+        String sandboxesCtx = buildAvailableSandboxesContext();
+        String affinityNote = (taskSandbox != null && !taskSandbox.isBlank())
+                ? "\n\n[Assigned Target Sandbox: " + taskSandbox + "]"
+                : "";
         List<BaseTool> tools = agentToolMap.getOrDefault(ag, Collections.emptyList());
-        String out = executeSubAgent(new AgentRequest(ag, BASE_AGENT_POLICY + "\n" + defInst + ctxInfo, cfg.getModelName(), cfg.getProvider(), instruction, tools, cfg.getServerUrl()));
-        return "=== [" + ag + "] ===\n" + com.mkpro.plugins.ToolOutputPruner.pruneText(out, 10_000);
+        String out = executeSubAgent(new AgentRequest(ag, BASE_AGENT_POLICY + "\n" + defInst + ctxInfo + sandboxesCtx + affinityNote, cfg.getModelName(), cfg.getProvider(), instruction, tools, cfg.getServerUrl()));
+        return "=== [" + ag + sandboxSuffix + "] ===\n" + com.mkpro.plugins.ToolOutputPruner.pruneText(out, 10_000);
     }
 
     public String executeDirectDispatch(String agentName, String userPrompt, Consumer<String> chunkConsumer) {
@@ -1462,7 +1576,8 @@ public class AgentManager {
         String agentInstruction = (def != null && def.getInstruction() != null) ? def.getInstruction() : "";
         boolean needsCtx = def == null || def.isNeedsContext();
         String agentContext = needsCtx ? ((projectContext != null && !projectContext.isEmpty()) ? "\n\n" + projectContext : "") : "";
-        String fullInstruction = BASE_AGENT_POLICY + "\n" + agentInstruction + agentContext;
+        String sandboxesCtx = buildAvailableSandboxesContext();
+        String fullInstruction = BASE_AGENT_POLICY + "\n" + agentInstruction + agentContext + sandboxesCtx;
 
         List<BaseTool> tools = agentToolMap.getOrDefault(agentName, Collections.emptyList());
         if (tools.isEmpty() && def != null && def.getTools() != null && toolRegistry != null) {
@@ -1486,7 +1601,28 @@ public class AgentManager {
             chunkConsumer
         );
 
-        String result = executeSubAgent(request);
+        String defSandbox = (def != null && def.getSandbox() != null && !def.getSandbox().isBlank())
+                ? def.getSandbox().trim() : null;
+        String result;
+        if (defSandbox != null) {
+            com.mkpro.api.engine.TurnExecutionContext cur = com.mkpro.api.engine.TurnExecutionContext.current();
+            com.mkpro.api.engine.TurnExecutionContext subCtx = (cur != null)
+                    ? cur.forkForSubAgent(defSandbox)
+                    : new com.mkpro.api.engine.TurnExecutionContext(
+                            "direct-" + java.util.UUID.randomUUID().toString().substring(0, 8),
+                            "interactive",
+                            com.mkpro.api.security.ApprovalPolicy.AUTO_APPROVE,
+                            null);
+            if (cur == null) subCtx.setSandboxId(defSandbox);
+            com.mkpro.api.engine.TurnExecutionContext prev = com.mkpro.api.engine.TurnExecutionContext.attach(subCtx);
+            try {
+                result = executeSubAgent(request);
+            } finally {
+                com.mkpro.api.engine.TurnExecutionContext.detach(prev);
+            }
+        } else {
+            result = executeSubAgent(request);
+        }
 
         if (context != null && context.getActionLogger() != null) {
             context.getActionLogger().log(agentName, result);
